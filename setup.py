@@ -52,6 +52,7 @@ version = get_version_from_source("src/gym_duckiematrix/__init__.py")
 # The requirements here must be broad.
 
 install_requires = [
+    "dtps-http>=1.6.1,<2",
     "duckietown-messages>=0.1.2,<0.2",
     "duckietown-sdk>=0.4.0,<0.5",
     "gymnasium>=1.2.0,<2",

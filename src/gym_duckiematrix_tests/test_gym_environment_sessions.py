@@ -1,24 +1,30 @@
 """Unit tests for GymEnvironment global world-session handling."""
 
+import asyncio
 import json
 import math
 import os
 import unittest
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from runpy import run_path
 from threading import Event, Thread, current_thread
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
+from dtps_http import RawData
+from dtps_http.exceptions import NoSuchTopic
 from duckietown.sdk.robots import EnvironmentInfo
 from duckietown.sdk.robots.duckiebot import DB21J
 from duckietown.sdk.utils.lane_position import (
+    LanePosition,
     LanePositionCalculator,
     MapInterpreter,
+    NotInLane,
 )
 from duckietown_messages.geometry_3d import (
     Position,
@@ -26,8 +32,14 @@ from duckietown_messages.geometry_3d import (
     Transformation,
 )
 from duckietown_messages.simulation import WorldEntityOutput
+from gymnasium.error import ResetNeeded
 
-from gym_duckiematrix.db21j_env import DuckiematrixDB21JEnv
+from gym_duckiematrix.db21j_env import (
+    DuckiematrixDB21JEnv,
+    _LanePose,
+    _read_step_seconds,
+)
+from gym_duckiematrix.db21j_vector_env import DuckiematrixDB21JVectorEnv
 from gym_duckiematrix.gym_environment import GymEnvironment
 
 
@@ -38,6 +50,14 @@ class _FakeWorldInput:
         self.started = 0
         self.stopped = 0
         self.has_started = False
+        self.pending: deque[dict[str, Any]] = deque()
+
+    def get(self, *, block: bool, timeout: float) -> dict[str, Any] | None:
+        if not self.pending or not block or timeout <= 0:
+            return None
+        message = self.pending.popleft()
+        self.current_session_id = message["session_id"]
+        return message
 
     def attach(self, callback: Callable[[dict[str, Any]], None]) -> None:
         self.callback = callback
@@ -143,6 +163,38 @@ def _check_equal(actual: object, expected: object) -> None:
     if actual != expected:
         message = f"Expected {expected!r}, received {actual!r}."
         pytest.fail(message)
+
+
+def _read_dtps(
+    task: Coroutine[None, None, object], *, block: bool, timeout: float,
+) -> object:
+    if not block:
+        pytest.fail("The clock reader must wait for the DTPS result.")
+    return asyncio.run(asyncio.wait_for(task, timeout))
+
+
+def _vector_observation(
+    session: int, names: list[str], positions: tuple[float, float],
+) -> dict[str, Any]:
+    return {
+        "session_id": session,
+        "entities": {
+            name: {
+                "pose": {
+                    "header": {"timestamp": float(session)},
+                    "target": name,
+                    "source": "world",
+                    "position": {"x": x, "y": 0.0, "z": 0.0},
+                    "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                },
+                "compressed_image": {
+                    "header": {"timestamp": float(session)},
+                    "data": bytes([session]),
+                },
+            }
+            for name, x in zip(names, positions, strict=True)
+        },
+    }
 
 
 class GymEnvironmentSessionTests(unittest.TestCase):
@@ -259,6 +311,174 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 entity["differential_pwm"], {"left": 0.2, "right": 0.1},
             )
 
+    def test_synchronous_step_checks_session_and_preserves_pose(self) -> None:
+        """Send the reset pose only for the session the client read."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        names = bridge.vehicle_names
+        world_input.pending.append(_vector_observation(7, names, (0.0, 0.0)))
+        pose = Transformation(
+            position=Position(x=0.88, y=0.185, z=0.0),
+            rotation=Quaternion(w=1.0, x=0.0, y=0.0, z=0.0),
+            source="world",
+        )
+        commands = {
+            name: vehicle.make_world_entity_output(
+                left_pwm=0.0, right_pwm=0.0, reset_state=name == names[0],
+                reset_pose=pose if name == names[0] else None,
+            )
+            for name, vehicle in bridge.vehicles.items()
+        }
+        bridge.start()
+        try:
+            observed = bridge.observe(timeout=1)
+            bridge.step_commands(
+                commands, expected_session_id=observed["session_id"],
+            )
+            world_input.current_session_id = 8
+            with pytest.raises(RuntimeError, match="now at 8"):
+                bridge.step_commands(commands, expected_session_id=7)
+        finally:
+            bridge.stop()
+        (published,) = world_output.published
+        _check_equal(published["session_id"], 7)
+        entities = published["entities"]
+        _check_equal(entities[names[0]]["state_reset_pose"], {
+            "source": "world",
+            "position": {"x": 0.88, "y": 0.185, "z": 0.0},
+            "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+        })
+        if "state_reset_pose" in entities[names[1]]:
+            pytest.fail("The active replica received a reset pose.")
+
+    def test_vector_keeps_final_frame_and_resets_only_done(self) -> None:
+        """Reset one replica while the other reaches its time limit."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        names = bridge.vehicle_names
+        for session, positions in enumerate(
+            [(0.0, 0.0), (0.9, 0.0), (1.0, 0.1), (0.0, 0.2)],
+            start=7,
+        ):
+            world_input.pending.append(
+                _vector_observation(session, names, positions),
+            )
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value={}),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+            patch(f"{module}.LanePositionCalculator"),
+            patch(f"{module}.JPEG.decode", side_effect=self._frame),
+            patch(
+                f"{module}._lane_reward",
+                side_effect=[(-10.0, True), (1.0, False), (2.0, False)],
+            ),
+        ):
+            env = DuckiematrixDB21JVectorEnv(max_episode_steps=np.int64(2))
+            try:
+                pose = {"x": 0.9, "y": 0, "yaw": 0, "source": "world"}
+                wrong_frame = {**pose, "source": "camera"}
+                for options in (
+                    {"poses": [wrong_frame, None]},
+                    {"pose_choices": [wrong_frame]},
+                ):
+                    with pytest.raises(ValueError, match="frame"):
+                        env.reset(options=options)
+                _check_equal(world_output.published, [])
+                env.reset(options={
+                    "poses": [pose, None],
+                })
+                actions = np.ones((2, 2), dtype=np.float32)
+                final, _, ended, timed_out, info = env.step(actions)
+                np.testing.assert_array_equal(ended, [True, False])
+                np.testing.assert_array_equal(timed_out, [False, False])
+                np.testing.assert_array_equal(
+                    info["reset_mask"], [False, False],
+                )
+                fresh, reward, ended, timed_out, info = env.step(actions)
+            finally:
+                env.close()
+        np.testing.assert_array_equal(final[:, 0, 0, 0], [9, 9])
+        np.testing.assert_array_equal(fresh[:, 0, 0, 0], [10, 10])
+        np.testing.assert_array_equal(reward, [0.0, 2.0])
+        np.testing.assert_array_equal(ended, [False, False])
+        np.testing.assert_array_equal(timed_out, [False, True])
+        np.testing.assert_array_equal(info["reset_mask"], [True, False])
+        initial = world_output.published[0]["entities"][names[0]]
+        _check_equal(initial["state_reset_pose"]["source"], "world")
+        mixed = world_output.published[-1]["entities"]
+        _check_equal(mixed[names[0]]["state_reset_flag"], {"data": True})
+        _check_equal(
+            mixed[names[0]]["differential_pwm"], {"left": 0.0, "right": 0.0},
+        )
+        np.testing.assert_allclose(
+            list(mixed[names[1]]["differential_pwm"].values()), [0.4, 0.4],
+        )
+
+    def test_vector_rejects_invalid_episode_limit(self) -> None:
+        """Do not start a client with an invalid time limit."""
+        with patch(
+            "gym_duckiematrix.db21j_vector_env.GymEnvironment",
+        ) as bridge:
+            for limit in (math.nan, 1.5, True):
+                with (
+                    self.subTest(limit=limit),
+                    pytest.raises(ValueError, match="max_episode_steps"),
+                ):
+                    DuckiematrixDB21JVectorEnv(
+                        max_episode_steps=cast("Any", limit),
+                    )
+        bridge.assert_not_called()
+
+    def test_vector_lane_errors_report_off_lane_slots_separately(self) -> None:
+        """Report signed offsets without advancing the simulation."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        for session in (7, 8):
+            world_input.pending.append(
+                _vector_observation(session, bridge.vehicle_names, (0.0, 0.0)),
+            )
+        on_lane, off_lane = Mock(), Mock()
+        on_lane.get_lane_pos2.return_value = LanePosition(0.125, 1.0, 0, -0.25)
+        off_lane.get_lane_pos2.side_effect = NotInLane("off road")
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value={}),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+            patch(
+                f"{module}.LanePositionCalculator",
+                side_effect=[on_lane, off_lane],
+            ),
+            patch(f"{module}.JPEG.decode", side_effect=self._frame),
+        ):
+            env = DuckiematrixDB21JVectorEnv()
+            try:
+                with pytest.raises(ResetNeeded, match="Call reset"):
+                    env.lane_errors()
+                env.reset()
+                errors, valid = env.lane_errors()
+                expected = np.array(
+                    [[0.125, -0.25], [0.0, 0.0]], dtype=np.float32,
+                )
+                np.testing.assert_array_equal(errors, expected, strict=True)
+                np.testing.assert_array_equal(
+                    valid, [True, False], strict=True,
+                )
+                _check_equal(len(world_output.published), 1)
+            finally:
+                env.close()
+
+    @staticmethod
+    def _frame(data: bytes) -> np.ndarray:
+        return np.full((480, 640, 3), data[0], dtype=np.uint8)
+
     def test_replica_steps_reject_partial_and_invalid_commands(self) -> None:
         """Validate full finite command batches before publishing."""
         environment, world_input, world_output = _make_environment(
@@ -340,6 +560,10 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             patch("gym_duckiematrix.db21j_env.DB21J"),
             patch("gym_duckiematrix.db21j_env.DTPSWorldInput"),
             patch("gym_duckiematrix.db21j_env.DTPSWorldOutput"),
+            patch(
+                "gym_duckiematrix.db21j_env._read_step_seconds",
+                return_value=0.05,
+            ),
             patch("gym_duckiematrix.db21j_env.MapInterpreter"),
             patch("gym_duckiematrix.db21j_env.import_module") as importer,
         ):
@@ -405,7 +629,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
         with patch.multiple(
             environment, create=True,
             _publish_world_output=publish, _wait_for_world_state=Mock(),
-            _session_id=1, _observation=None, _pose=None,
+            _session_id=1, _observation=None, _pose=None, _pose_source="world",
         ):
             environment.reset(
                 options={"pose": {"x": 1.3, "y": 0.42, "yaw": math.pi / 2}},
@@ -423,12 +647,14 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 pytest.fail("A reset with a pose must set the reset flag.")
             stored = {
                 "timestamp": 3.0,
+                "source": "world",
                 "position": {"x": 0.5, "y": 0.6, "z": 0.0},
                 "rotation": {"w": 0.0, "x": 0.0, "y": 0.0, "z": 1.0},
             }
             environment.reset(options={"pose": stored})
             pose = publish.call_args.kwargs["reset_pose"]
             _check_equal((pose.position.x, pose.rotation.z), (0.5, 1.0))
+            _check_equal(pose.source, "world")
             environment.reset(options={"pose": pose})
             _check_equal(publish.call_args.kwargs["reset_pose"], pose)
             environment.reset()
@@ -437,6 +663,10 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             for bad in ({"x": 1.0, "y": 2.0}, (1.0, 2.0, 0.0), "home"):
                 with pytest.raises(ValueError, match="'pose' reset option"):
                     environment.reset(options={"pose": bad})
+            with pytest.raises(ValueError, match="reported frame"):
+                environment.reset(options={
+                    "pose": {**stored, "source": "camera"},
+                })
             publish.assert_not_called()
 
     def test_db21j_reset_rejects_degenerate_poses(self) -> None:
@@ -484,7 +714,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             environment, create=True,
             robot=robot, _world_output=world_output,
             _entity_name="map_0/vehicle_0", _wait_for_world_state=Mock(),
-            _session_id=1, _observation=None, _pose=None,
+            _session_id=1, _observation=None, _pose=None, _pose_source="world",
         ):
             environment.reset(
                 options={"pose": {"x": 1.3, "y": 0.42, "yaw": -2.0}},
@@ -536,6 +766,10 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 patch("gym_duckiematrix.db21j_env.DB21J"),
                 patch("gym_duckiematrix.db21j_env.DTPSWorldInput") as inputs,
                 patch("gym_duckiematrix.db21j_env.DTPSWorldOutput"),
+                patch(
+                    "gym_duckiematrix.db21j_env._read_step_seconds",
+                    return_value=0.05,
+                ),
                 patch("gym_duckiematrix.db21j_env.MapInterpreter"),
                 patch(
                     "gym_duckiematrix.db21j_env.JPEG.decode",
@@ -627,6 +861,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                     _pose=pose,
                     _previous_pose=previous_pose,
                     _lane_position_calculator=calculator,
+                    _step_seconds=1.0,
                     _observation=np.zeros((1, 1, 3), dtype=np.uint8),
                     _publish_world_output=Mock(),
                     _wait_for_world_state=Mock(),
@@ -640,6 +875,77 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                     pytest.fail(f"Lane reward is incorrect for {tile!r}.")
                 if terminated or truncated:
                     pytest.fail(f"On-lane travel terminated on {tile!r}.")
+
+    def test_db21j_reward_uses_signed_motion_and_simulated_time(self) -> None:
+        """Score signed lane velocity independently of capture time."""
+        fixture_path = Path(__file__).with_name("embedded_map_fixture.json")
+        calculator = LanePositionCalculator(
+            MapInterpreter(json.loads(fixture_path.read_text())),
+        )
+        env = DuckiematrixDB21JEnv.__new__(DuckiematrixDB21JEnv)
+        env._lane_position_calculator = calculator  # noqa: SLF001
+        env._step_seconds = 0.05  # noqa: SLF001
+        pose: _LanePose = {
+            "timestamp": 2.0,
+            "position": {"x": 0.88, "y": 0.1755, "z": 0.0},
+            "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+        }
+        for x, y, interval, expected in (
+            (0.87, 0.1755, 0.05, 0.2),
+            (0.87, 0.1755, 0.20, 0.2),
+            (0.89, 0.1755, 0.05, -0.2),
+            (0.88, 0.1855, 0.05, 0.0),
+        ):
+            previous: _LanePose = {
+                **pose,
+                "timestamp": 2.0 - interval,
+                "position": {"x": x, "y": y, "z": 0.0},
+            }
+            with self.subTest(x=x, y=y, capture_interval=interval):
+                reward, ended = env._get_reward(pose, previous)  # noqa: SLF001
+                _check_equal(reward, pytest.approx(expected, abs=1e-8))
+                _check_equal(ended, expected=False)
+
+    def test_db21j_waits_for_engine_clock(self) -> None:
+        """Allow late publication, but stop waiting at the deadline."""
+        module = "gym_duckiematrix.db21j_env"
+        with patch(f"{module}.DTPS.get_connector") as get_connector:
+            connector = get_connector.return_value
+            connector.arun.side_effect = _read_dtps
+            clock = connector.context.navigate.return_value
+            clock.data_get = AsyncMock(side_effect=[
+                NoSuchTopic(),
+                RawData.simple_string(""),
+                RawData.cbor_from_native_object({"data": 0.05}),
+            ])
+            _check_equal(_read_step_seconds("engine.test", 7601, 0.08), 0.05)
+            connector.context.navigate.assert_called_once_with(
+                "map", "delta_time",
+            )
+            clock.data_get.side_effect = NoSuchTopic
+            with pytest.raises(TimeoutError, match="map/delta_time"):
+                _read_step_seconds("engine.test", 7601, 0.02)
+
+    def test_db21j_rejects_invalid_step_duration(self) -> None:
+        """Reject malformed or out-of-range clock data."""
+        module = "gym_duckiematrix.db21j_env"
+        with patch(f"{module}.DTPS.get_connector") as get_connector:
+            connector = get_connector.return_value
+            connector.arun.side_effect = _read_dtps
+            clock = connector.context.navigate.return_value
+            clock.data_get = AsyncMock()
+            for reading in (
+                {}, {"data": 0.0}, {"data": float("nan")}, {"data": True},
+                {"data": 10**400},
+            ):
+                clock.data_get.return_value = RawData.cbor_from_native_object(
+                    reading,
+                )
+                with (
+                    self.subTest(reading=reading),
+                    pytest.raises(ValueError, match="map/delta_time"),
+                ):
+                    _read_step_seconds("engine.test", 7601, 0.1)
 
     def test_db21j_world_state_wait_has_deadline(self) -> None:
         """Report a world-state timeout without waiting forever."""
@@ -689,6 +995,26 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 pytest.raises(ValueError, match="image and pose"),
             ):
                 environment.reset()
+
+    def test_db21j_rejects_skipped_world_state(self) -> None:
+        """Do not score displacement across a missing Gym session."""
+        environment = DuckiematrixDB21JEnv.__new__(DuckiematrixDB21JEnv)
+        world_input = _FakeWorldInput()
+        world_input.pending.extend([{"session_id": 10}, {"session_id": 12}])
+        consume = Mock(return_value=True)
+        with (
+            patch.multiple(
+                environment, create=True,
+                _world_input=world_input, _session_id=10, _timeout=0.1,
+                _publish_world_output=Mock(), _consume_world_input=consume,
+                _observation=None, _pose=None,
+            ),
+            pytest.raises(
+                RuntimeError, match="Expected Gym session 11, got 12",
+            ),
+        ):
+            environment.step(np.zeros(2))
+        consume.assert_not_called()
 
     def test_db21j_map_timeout_cleans_up_components(self) -> None:
         """Stop components when a map read times out."""
@@ -895,11 +1221,19 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                         return_value=(["vehicle_a"], []),
                     ),
                     patch("gym_duckiematrix.db21j_env.DB21J"),
+                    patch(
+                        "gym_duckiematrix.db21j_env._read_step_seconds",
+                        return_value=0.05,
+                    ) as read_step_seconds,
                     patch("gym_duckiematrix.db21j_env.MapInterpreter"),
                 ):
                     environment_cls(
                         shm_path=shm_base, host="engine.test", port=7601,
                     )
+                    if environment_cls is DuckiematrixDB21JEnv:
+                        read_step_seconds.assert_called_once_with(
+                            "engine.test", 7601, 10.0,
+                        )
                 for factory, suffix in (
                     (input_factory, ".world_input"),
                     (output_factory, ".world_output"),
@@ -1144,12 +1478,12 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             },
         }
         calculator = Mock()
-        calculator.get_lane_pos2.return_value = (
-            SimpleNamespace(dist=0.0, dot_dir=1.0)
+        calculator.closest_curve_point.return_value = (
+            np.array([0.2, 0.0, 1.6]), np.array([0.0, 0.0, 1.0]),
         )
         previous_pose = dict(pose)
         previous_pose["timestamp"] = 1.0
-        previous_pose["position"] = {"x": 0.1, "y": 1.6, "z": 0.0}
+        previous_pose["position"] = {"x": 0.2, "y": 1.5, "z": 0.0}
         observation = np.zeros((1, 1, 3), dtype=np.uint8)
         action = np.zeros(2)
         with patch.multiple(
@@ -1158,6 +1492,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             _pose=pose,
             _previous_pose=previous_pose,
             _lane_position_calculator=calculator,
+            _step_seconds=1.0,
             _observation=observation,
             _publish_world_output=Mock(),
             _wait_for_world_state=Mock(),
@@ -1168,7 +1503,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             )
         if not math.isclose(reward, 0.1) or terminated or truncated:
             pytest.fail("World-frame motion changed the lane reward.")
-        arguments = calculator.get_lane_pos2.call_args.args
+        arguments = calculator.closest_curve_point.call_args.args
         coordinates = arguments[0].tolist()
         _check_equal(coordinates, [0.2, 0.0, 1.6])
         if not math.isclose(arguments[1], -math.pi / 2):

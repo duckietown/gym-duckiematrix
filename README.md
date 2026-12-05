@@ -1,13 +1,14 @@
 # Gym-Duckiematrix
 
-Run synchronized Duckiematrix simulations through either a multi-entity
-callback API or a single-Duckiebot Gymnasium environment.
+Run synchronized Duckiematrix simulations through a multi-entity callback
+API or scalar and vector Gymnasium environments.
 
 ## Requirements
 
 Use Python 3.12 or newer, `duckietown-sdk>=0.4.0,<0.5`, and
-`duckietown-messages>=0.1.0,<0.2`. Package installation requires compatible
-SDK and messages releases to be available on PyPI.
+`duckietown-messages>=0.1.2,<0.2`. World I/O uses `dtps-http>=1.6.1,<2`.
+Package installation requires compatible SDK and messages releases to be
+available on PyPI.
 
 On Linux, install the `libturbojpeg0` system package. From this checkout:
 
@@ -110,14 +111,65 @@ Both paths use the same global session and output transport, including
 when SHM is selected. `environment.vehicles` returns a copy of the vehicle
 mapping without starting additional sensor or actuator streams.
 
-This supports controlled parallel diagnostics, not a Gymnasium vector
-training API. The Engine does not yet enforce an exclusive coordinator,
-bind messages to a run ID, or implement reset-only transitions. Its current
-reset flag resets a vehicle and then integrates it. Do not interpret that
-as `NEXT_STEP` autoreset, wrap independent scalar clients in
-`SyncVectorEnv`/`AsyncVectorEnv` against one Engine, or rely on independent
-episode/reset guarantees. Run exactly one global Gym publisher and restart
-the owned simulation and client together after an uncertain step failure.
+## Vector Gymnasium API
+
+Use one `DuckiematrixDB21JVectorEnv` per Engine for the Duckiebot
+camera lane-following task. The adapter discovers the slots and publishes a
+single complete batch. It requires one Duckiebot and a 640x480 robot camera
+per replica. A singleton also uses batched spaces. Set `max_episode_steps`
+to a positive integer. Use DTPS with `host` and `port`; start the Engine
+and Renderer separately.
+
+```python
+from gym_duckiematrix.db21j_vector_env import DuckiematrixDB21JVectorEnv
+
+env = DuckiematrixDB21JVectorEnv(max_episode_steps=128)
+try:
+    obs, info = env.reset(seed=7)
+    obs, rewards, terminated, truncated, info = env.step(
+        env.action_space.sample(),
+    )
+finally:
+    env.close()
+```
+
+The step that ends an episode returns the actual final observation. On
+the next step (`NEXT_STEP`), those slots reset with zero wheel PWM while
+the active slots step. Exclude rows marked by `info["reset_mask"]` from
+replay and losses. The Engine still integrates the global tick; this is
+not a general per-slot physics freeze for arbitrary robot models.
+
+Both Duckiebot adapters reward signed velocity along the selected lane
+minus ten times the absolute lateral deviation from its centerline.
+Motion against the lane direction reduces the reward; sideways motion
+does not count as progress. The adapters read the Engine's retained
+`map/delta_time` (its Gym step duration) over DTPS at startup, even when
+using SHM for world I/O. Client and camera delays do not change the
+reward for the same transition.
+
+After `reset()` or `step()`, `env.lane_errors()` reports the same slot
+order as the camera batch. It returns an `(N, 2)` `float32` array of
+signed lateral offsets (meters) and heading errors (radians), plus an
+`(N,)` boolean lane-validity mask. Positive means right of the lane
+center or tangent. Off-lane rows have zero readings and a false mask.
+This privileged telemetry is for simulator experts and diagnostics; it
+does not change the camera observation or advance the simulator.
+
+Use `reset(options={"poses": [...]})` to supply one explicit pose or
+`None` per slot, or `reset(seed=7, options={"pose_choices": [...]})` to
+sample from a nonempty list of known valid starts on reset and autoreset.
+For example, `{"x": 0.88, "y": 0.185, "yaw": 0.0}` is the `loop` spawn.
+Coordinates are in the Engine's reported frame, with yaw in radians.
+An explicit `source` in a pose mapping must match that frame.
+Slot streams are independent and reproducible for the same seed and
+Engine port. Without poses, each slot uses its authored spawn.
+
+Run exactly one global Gym publisher per Engine. Do not wrap separate
+scalar clients against one Engine in `SyncVectorEnv` or `AsyncVectorEnv`.
+The Engine does not enforce a run-bound exclusive lease. The scalar and
+vector adapters reject skipped sessions rather than rewarding the wrong
+tick. Restart the simulation and recreate the client after an uncertain
+step.
 
 ## Single-Duckiebot Gymnasium API
 
@@ -156,15 +208,15 @@ two finite values; values outside `[-1, 1]` are clipped before applying the
 existing 0.4 motor scaling.
 
 The environment consumes an image and pose from the same world-input
-session. Map-layer and world-state reads use
+session. Map-layer, step-duration, and world-state reads use
 the positive `timeout` in seconds; unavailable data raises `TimeoutError`,
-and an incomplete session raises `ValueError` identifying the entity and
-session. The reward uses forward lane progress and lateral lane deviation;
-leaving a supported lane terminates the episode with the configured
-`out_of_road_penalty`.
+and invalid step-duration data or an incomplete session raises
+`ValueError`. An incomplete session error identifies the entity and
+session. Reaching a non-drivable tile or leaving the map terminates the
+episode with the configured `out_of_road_penalty`.
 
 The scalar wrapper rejects replicated Engines before creating publishers.
-Use one `GymEnvironment` bridge for parallel diagnostics. Both APIs accept
+Use the vector adapter for replicated training. Both APIs accept
 `host` and `port` for discovery, SDK map components and world transports,
 for example `DuckiematrixDB21JEnv(host="engine.example", port=7601)`.
 

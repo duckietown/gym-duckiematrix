@@ -23,8 +23,9 @@ from duckietown.sdk.robots import (
 from duckietown.sdk.robots.duckiebot import DB21M
 from duckietown.sdk.robots.duckiebot.generic import GenericDuckiebot
 from duckietown.sdk.robots.generic_vehicle import GenericVehicle
-from duckietown_messages.colors import RGBA
 from duckietown_messages.simulation import WorldEntityOutput
+
+from gym_duckiematrix.utils import world_entity_output_to_native
 
 _ENGINE_HOST = "127.0.0.1"
 _ENGINE_PORT = 7501
@@ -287,6 +288,36 @@ class GymEnvironment:
         self._callback = callback
         self._world_input.attach(self._world_input_callback)
 
+    def observe(self, *, timeout: float) -> dict[str, Any]:
+        """Read the next observation without a step callback."""
+        if self._callback is not None or not self._world_input.has_started:
+            message = (
+                "Synchronous Gym reads require a started bridge "
+                "without a callback."
+            )
+            raise RuntimeError(message)
+        if not math.isfinite(timeout) or timeout <= 0:
+            message = "Observation timeout must be finite and positive."
+            raise ValueError(message)
+        observation = self._world_input.get(block=True, timeout=timeout)
+        if observation is None:
+            message = "Timed out waiting for the next Gym observation."
+            raise TimeoutError(message)
+        if (
+            not isinstance(observation, dict)
+            or self._get_session_id(observation) is None
+        ):
+            message = "WorldInput requires an integer session_id."
+            raise ValueError(message)
+        entities = observation.get("entities")
+        if not isinstance(entities, dict) or any(
+            not isinstance(entities.get(name), dict)
+            for name in self._vehicle_names
+        ):
+            message = "WorldInput is missing one or more replica vehicles."
+            raise ValueError(message)
+        return observation
+
     def step(self, actions: dict[str, tuple[float, float]]) -> None:
         """Publish one global world-output message.
 
@@ -341,12 +372,17 @@ class GymEnvironment:
                 message = "Motor commands must be finite."
                 raise ValueError(message)
 
-    def step_commands(self, commands: dict[str, WorldEntityOutput]) -> None:
+    def step_commands(
+        self,
+        commands: dict[str, WorldEntityOutput],
+        *,
+        expected_session_id: int | None = None,
+    ) -> None:
         """Publish vehicle commands and reset flags in one batch.
 
         Replicated runs require one command per advertised vehicle.
-        No strict run binding or reset-only transitions are supported.
-        Reset flags retain current Engine behavior.
+        Synchronous clients can bind a command to the session read
+        by observe(). Reset flags retain current Engine behavior.
         """
         self._validate_commands(commands)
         with self._profiler.profile("[gym]:step/total"):
@@ -357,6 +393,15 @@ class GymEnvironment:
                 message = (
                     "Cannot publish WorldOutput before receiving a WorldInput "
                     "with a session_id."
+                )
+                raise RuntimeError(message)
+            if (
+                expected_session_id is not None
+                and session_id != expected_session_id
+            ):
+                message = (
+                    f"Cannot answer session {expected_session_id}: "
+                    f"the bridge is now at {session_id}."
                 )
                 raise RuntimeError(message)
             callback_started_at_ms = self._active_callback_started_at_ms
@@ -380,7 +425,7 @@ class GymEnvironment:
                 }
                 entities = world_output["entities"]
                 for name, entity_output in commands.items():
-                    entities[name] = self._world_entity_output_to_native(
+                    entities[name] = world_entity_output_to_native(
                         entity_output,
                     )
             with self._profiler.profile("[gym]:step/publish-world-output"):
@@ -496,37 +541,3 @@ class GymEnvironment:
                 with self._lock:
                     if self._active_callback_session_id == session_id:
                         self._clear_active_callback()
-
-    @staticmethod
-    def _rgba_to_native(rgba: RGBA) -> dict[str, float]:
-        return {
-            "r": rgba.r,
-            "g": rgba.g,
-            "b": rgba.b,
-            "a": rgba.a,
-        }
-
-    @classmethod
-    def _world_entity_output_to_native(
-        cls,
-        entity_output: WorldEntityOutput,
-    ) -> dict[str, Any]:
-        payload = {}
-        differential_pwm = entity_output.differential_pwm
-        if differential_pwm is not None:
-            payload["differential_pwm"] = {
-                "left": differential_pwm.left,
-                "right": differential_pwm.right,
-            }
-        car_lights = entity_output.car_lights
-        if car_lights is not None:
-            payload["car_lights"] = {
-                "front_left": cls._rgba_to_native(car_lights.front_left),
-                "front_right": cls._rgba_to_native(car_lights.front_right),
-                "back_left": cls._rgba_to_native(car_lights.back_left),
-                "back_right": cls._rgba_to_native(car_lights.back_right),
-            }
-        state_reset_flag = entity_output.state_reset_flag
-        if state_reset_flag is not None:
-            payload["state_reset_flag"] = {"data": state_reset_flag.data}
-        return payload
