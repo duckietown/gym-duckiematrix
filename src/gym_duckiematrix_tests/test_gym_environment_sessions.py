@@ -1,33 +1,62 @@
 """Unit tests for GymEnvironment global world-session handling."""
 
+import asyncio
 import json
 import math
 import os
 import unittest
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from runpy import run_path
 from threading import Event, Thread, current_thread
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
+from dtps_http import RawData
+from dtps_http.exceptions import NoSuchTopic
 from duckietown.sdk.robots import EnvironmentInfo
 from duckietown.sdk.robots.duckiebot import DB21J
 from duckietown.sdk.utils.lane_position import (
+    LanePosition,
     LanePositionCalculator,
     MapInterpreter,
+    NotInLane,
 )
 from duckietown_messages.geometry_3d import (
     Position,
     Quaternion,
     Transformation,
 )
-from duckietown_messages.simulation import WorldEntityOutput
+from duckietown_messages.simulation import (
+    CameraExposure,
+    EgoLedProfile,
+    SunDirection,
+    VehicleDynamics,
+    WorldEntityOutput,
+)
+from gymnasium.error import ResetNeeded
 
-from gym_duckiematrix.db21j_env import DuckiematrixDB21JEnv
+from gym_duckiematrix._camera_effects import CameraEffects
+from gym_duckiematrix._observation_delay import FrameDelivery
+from gym_duckiematrix.camera_calibration import fit_decoded_rgb_calibration
+from gym_duckiematrix.db21j_env import (
+    DuckiematrixDB21JEnv,
+    _LanePose,
+    _read_step_seconds,
+)
+from gym_duckiematrix.db21j_vector_env import DuckiematrixDB21JVectorEnv
+from gym_duckiematrix.episode import (
+    CameraEffectsSettings,
+    DecodedRgbCalibration,
+    DecodedRgbCalibrationPoint,
+    EpisodeSeed,
+    EpisodeSettings,
+    FrameDeliverySettings,
+)
 from gym_duckiematrix.gym_environment import GymEnvironment
 
 
@@ -38,6 +67,14 @@ class _FakeWorldInput:
         self.started = 0
         self.stopped = 0
         self.has_started = False
+        self.pending: deque[dict[str, Any]] = deque()
+
+    def get(self, *, block: bool, timeout: float) -> dict[str, Any] | None:
+        if not self.pending or not block or timeout <= 0:
+            return None
+        message = self.pending.popleft()
+        self.current_session_id = message["session_id"]
+        return message
 
     def attach(self, callback: Callable[[dict[str, Any]], None]) -> None:
         self.callback = callback
@@ -143,6 +180,38 @@ def _check_equal(actual: object, expected: object) -> None:
     if actual != expected:
         message = f"Expected {expected!r}, received {actual!r}."
         pytest.fail(message)
+
+
+def _read_dtps(
+    task: Coroutine[None, None, object], *, block: bool, timeout: float,
+) -> object:
+    if not block:
+        pytest.fail("The clock reader must wait for the DTPS result.")
+    return asyncio.run(asyncio.wait_for(task, timeout))
+
+
+def _vector_observation(
+    session: int, names: list[str], positions: tuple[float, float],
+) -> dict[str, Any]:
+    return {
+        "session_id": session,
+        "entities": {
+            name: {
+                "pose": {
+                    "header": {"timestamp": float(session)},
+                    "target": name,
+                    "source": "world",
+                    "position": {"x": x, "y": 0.0, "z": 0.0},
+                    "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                },
+                "compressed_image": {
+                    "header": {"timestamp": float(session)},
+                    "data": bytes([session]),
+                },
+            }
+            for name, x in zip(names, positions, strict=True)
+        },
+    }
 
 
 class GymEnvironmentSessionTests(unittest.TestCase):
@@ -259,6 +328,230 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 entity["differential_pwm"], {"left": 0.2, "right": 0.1},
             )
 
+    def test_synchronous_step_checks_session_and_preserves_pose(self) -> None:
+        """Send the reset pose only for the session the client read."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        names = bridge.vehicle_names
+        world_input.pending.append(_vector_observation(7, names, (0.0, 0.0)))
+        pose = Transformation(
+            position=Position(x=0.88, y=0.185, z=0.0),
+            rotation=Quaternion(w=1.0, x=0.0, y=0.0, z=0.0),
+            source="world",
+        )
+        commands = {
+            name: vehicle.make_world_entity_output(
+                left_pwm=0.0, right_pwm=0.0, reset_state=name == names[0],
+                reset_pose=pose if name == names[0] else None,
+            )
+            for name, vehicle in bridge.vehicles.items()
+        }
+        bridge.start()
+        try:
+            observed = bridge.observe(timeout=1)
+            bridge.step_commands(
+                commands, expected_session_id=observed["session_id"],
+            )
+            world_input.current_session_id = 8
+            with pytest.raises(RuntimeError, match="now at 8"):
+                bridge.step_commands(commands, expected_session_id=7)
+        finally:
+            bridge.stop()
+        (published,) = world_output.published
+        _check_equal(published["session_id"], 7)
+        entities = published["entities"]
+        _check_equal(entities[names[0]]["state_reset_pose"], {
+            "source": "world",
+            "position": {"x": 0.88, "y": 0.185, "z": 0.0},
+            "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+        })
+        if "state_reset_pose" in entities[names[1]]:
+            pytest.fail("The active replica received a reset pose.")
+
+    def test_vector_keeps_final_frame_and_resets_only_done(self) -> None:
+        """Reset one replica while the other reaches its time limit."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        names = bridge.vehicle_names
+        for session, positions in enumerate(
+            [(0.0, 0.0), (0.9, 0.0), (1.0, 0.1), (0.0, 0.2)],
+            start=7,
+        ):
+            world_input.pending.append(
+                _vector_observation(session, names, positions),
+            )
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value={}),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+            patch(f"{module}.LanePositionCalculator"),
+            patch(f"{module}.JPEG.decode", side_effect=self._frame),
+            patch(
+                f"{module}._lane_reward",
+                side_effect=[(-10.0, True), (1.0, False), (2.0, False)],
+            ),
+        ):
+            env = DuckiematrixDB21JVectorEnv(max_episode_steps=np.int64(2))
+            try:
+                pose = {"x": 0.9, "y": 0, "yaw": 0, "source": "world"}
+                wrong_frame = {**pose, "source": "camera"}
+                for options in (
+                    {"poses": [wrong_frame, None]},
+                    {"pose_choices": [wrong_frame]},
+                ):
+                    with pytest.raises(ValueError, match="frame"):
+                        env.reset(options=options)
+                _check_equal(world_output.published, [])
+                env.reset(options={
+                    "poses": [pose, None],
+                })
+                actions = np.ones((2, 2), dtype=np.float32)
+                final, _, ended, timed_out, info = env.step(actions)
+                np.testing.assert_array_equal(ended, [True, False])
+                np.testing.assert_array_equal(timed_out, [False, False])
+                np.testing.assert_array_equal(
+                    info["reset_mask"], [False, False],
+                )
+                fresh, reward, ended, timed_out, info = env.step(actions)
+            finally:
+                env.close()
+        np.testing.assert_array_equal(final[:, 0, 0, 0], [9, 9])
+        np.testing.assert_array_equal(fresh[:, 0, 0, 0], [10, 10])
+        np.testing.assert_array_equal(reward, [0.0, 2.0])
+        np.testing.assert_array_equal(ended, [False, False])
+        np.testing.assert_array_equal(timed_out, [False, True])
+        np.testing.assert_array_equal(info["reset_mask"], [True, False])
+        initial = world_output.published[0]["entities"][names[0]]
+        _check_equal(initial["state_reset_pose"]["source"], "world")
+        mixed = world_output.published[-1]["entities"]
+        _check_equal(mixed[names[0]]["state_reset_flag"], {"data": True})
+        _check_equal(
+            mixed[names[0]]["differential_pwm"], {"left": 0.0, "right": 0.0},
+        )
+        np.testing.assert_allclose(
+            list(mixed[names[1]]["differential_pwm"].values()), [0.4, 0.4],
+        )
+
+    def test_vector_rejects_invalid_episode_limit(self) -> None:
+        """Do not start a client with an invalid time limit."""
+        with patch(
+            "gym_duckiematrix.db21j_vector_env.GymEnvironment",
+        ) as bridge:
+            for limit in (math.nan, 1.5, True):
+                with (
+                    self.subTest(limit=limit),
+                    pytest.raises(ValueError, match="max_episode_steps"),
+                ):
+                    DuckiematrixDB21JVectorEnv(
+                        max_episode_steps=cast("Any", limit),
+                    )
+        bridge.assert_not_called()
+
+    def test_vector_checks_authored_starts_against_each_replica(self) -> None:
+        """Select only starts aligned to the replica's road."""
+        replicas = _replica_manifest()
+        bridge, _, world_output = _make_environment(replicas)
+        frames: dict[str, dict[str, Any]] = {
+            "map_unused/lane_start_other_map": {"relative_to": "camera"},
+        }
+        tiles, tile_info = {}, {}
+        east = {"x": 0.2, "y": 0.1755, "yaw": 0.0}
+        west = {"x": 0.3, "y": 0.4095, "yaw": math.pi}
+        for replica in replicas:
+            (tile_map,) = replica.tile_map_keys
+            tile = f"{tile_map}/tile_0_0"
+            tile_info[tile_map] = {"tile_size": {"x": 0.585, "y": 0.585}}
+            tiles[tile] = {"type": "straight"}
+            frames[tile_map] = {"pose": dict.fromkeys(("x", "y", "yaw"), 0.0)}
+            frames[tile] = {"pose": {"x": 0.0, "y": 0.0, "yaw": 1.5 * math.pi}}
+            frames[f"{tile_map}/lane_start_west"] = {"pose": west.copy()}
+            frames[f"{tile_map}/lane_start_east"] = {"pose": east.copy()}
+        layers = {
+            "tile_info": {"data": tile_info},
+            "tiles": {"data": tiles},
+            "frames": {"data": frames},
+        }
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value=layers),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+        ):
+            env = DuckiematrixDB21JVectorEnv()
+            try:
+                _check_equal(env.lane_start_choices(), (east, west))
+                (second_map,) = replicas[1].tile_map_keys
+                key = f"{second_map}/lane_start_east"
+                for position, error in (
+                    ({"x": 1.5}, "straight or curve"),
+                    ({"y": 0.2925}, "too far"),
+                    ({"yaw": math.pi / 4}, "too far"),
+                    ({"x": math.nan}, "finite x"),
+                    ({"x": 0.225}, "matching authored lane starts"),
+                ):
+                    with self.subTest(position=position):
+                        frames[key]["pose"] = {**east, **position}
+                        with pytest.raises(ValueError, match=error):
+                            env.lane_start_choices()
+                frames.pop(key)
+                frames.pop(f"{second_map}/lane_start_west")
+                with pytest.raises(
+                    ValueError, match="No authored lane starts",
+                ):
+                    env.lane_start_choices()
+            finally:
+                env.close()
+        _check_equal(world_output.published, [])
+
+    def test_vector_lane_errors_report_off_lane_slots_separately(self) -> None:
+        """Report signed offsets without advancing the simulation."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        for session in (7, 8):
+            world_input.pending.append(
+                _vector_observation(session, bridge.vehicle_names, (0.0, 0.0)),
+            )
+        on_lane, off_lane = Mock(), Mock()
+        on_lane.get_lane_pos2.return_value = LanePosition(0.125, 1.0, 0, -0.25)
+        off_lane.get_lane_pos2.side_effect = NotInLane("off road")
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value={}),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+            patch(
+                f"{module}.LanePositionCalculator",
+                side_effect=[on_lane, off_lane],
+            ),
+            patch(f"{module}.JPEG.decode", side_effect=self._frame),
+        ):
+            env = DuckiematrixDB21JVectorEnv()
+            try:
+                with pytest.raises(ResetNeeded, match="Call reset"):
+                    env.lane_errors()
+                env.reset()
+                errors, valid = env.lane_errors()
+                expected = np.array(
+                    [[0.125, -0.25], [0.0, 0.0]], dtype=np.float32,
+                )
+                np.testing.assert_array_equal(errors, expected, strict=True)
+                np.testing.assert_array_equal(
+                    valid, [True, False], strict=True,
+                )
+                _check_equal(len(world_output.published), 1)
+            finally:
+                env.close()
+
+    @staticmethod
+    def _frame(data: bytes) -> np.ndarray:
+        return np.full((480, 640, 3), data[0], dtype=np.uint8)
+
     def test_replica_steps_reject_partial_and_invalid_commands(self) -> None:
         """Validate full finite command batches before publishing."""
         environment, world_input, world_output = _make_environment(
@@ -310,6 +603,482 @@ class GymEnvironmentSessionTests(unittest.TestCase):
         world_input.emit(message)
         callback.assert_called_once_with(message)
 
+    def test_vector_delay_keeps_independent_episode_history(self) -> None:
+        """Return two-step-old images without delaying live outcomes."""
+        bridge, world_input, _ = _make_environment(_replica_manifest())
+        for session in range(7, 13):
+            world_input.pending.append(
+                _vector_observation(session, bridge.vehicle_names, (0.1, 0.2)),
+            )
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value={}),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+            patch(f"{module}.LanePositionCalculator"),
+            patch(f"{module}.JPEG.decode", side_effect=self._frame),
+            patch(
+                f"{module}._lane_reward",
+                side_effect=[(-10.0, True), (1.0, False)] + [(2.0, False)] * 5,
+            ),
+        ):
+            env = DuckiematrixDB21JVectorEnv(observation_delay_steps=2)
+            try:
+                obs, info = env.reset()
+                np.testing.assert_array_equal(
+                    info["observation_age_steps"], [0, 0],
+                )
+                obs[:] = 0
+                actions = np.zeros((2, 2), dtype=np.float32)
+                for pixels, ages, expected_reward, ends, resets in (
+                    ([8, 8], [1, 1], [-10, 1], [True, False], [False, False]),
+                    ([10, 8], [0, 2], [0, 2], [False, False], [True, False]),
+                    ([10, 9], [1, 2], [2, 2], [False, False], [False, False]),
+                    ([10, 10], [2, 2], [2, 2], [False, False], [False, False]),
+                ):
+                    obs, reward, terminated, _, info = env.step(actions)
+                    np.testing.assert_array_equal(obs[:, 0, 0, 0], pixels)
+                    np.testing.assert_array_equal(
+                        info["observation_age_steps"], ages,
+                    )
+                    np.testing.assert_array_equal(info["reset_mask"], resets)
+                    np.testing.assert_array_equal(reward, expected_reward)
+                    np.testing.assert_array_equal(terminated, ends)
+            finally:
+                env.close()
+
+    def test_observation_delay_rejects_invalid_counts(self) -> None:
+        """Reject booleans, fractional steps, and negative delays."""
+        for cls in (DuckiematrixDB21JEnv, DuckiematrixDB21JVectorEnv):
+            for delay in (-1, True, 1.5):
+                with pytest.raises(ValueError, match="nonnegative integer"):
+                    cls(observation_delay_steps=delay)  # type: ignore[arg-type]
+
+    def test_image_delivery_holds_bursts_and_never_rewinds_on_late_arrival(
+        self,
+    ) -> None:
+        """Check real frame IDs, timestamp, and age after replay."""
+        profiles = [
+            (
+                FrameDeliverySettings(
+                    period_steps=2, jitter_steps=0, drop_probability=1.0,
+                    max_consecutive_drops=1,
+                ),
+                1, [0, 0, 0, 0, 0, 4, 4],
+            ),
+            (
+                FrameDeliverySettings(
+                    period_steps=1, jitter_steps=3, drop_probability=0.0,
+                    max_consecutive_drops=1, seed=6,
+                ),
+                0, [0, 0, 0, 1, 2, 4, 5],
+            ),
+        ]
+        for profile, delay, expected_frames in profiles:
+            record = EpisodeSettings(frame_delivery=profile).model_dump()
+            settings = EpisodeSettings.model_validate(record).frame_delivery
+            if settings is None:
+                pytest.fail("Replay lost frame delivery settings.")
+            buffer = FrameDelivery(settings, delay)
+            for step, expected in enumerate(expected_frames):
+                frame = np.full((2, 2, 3), step, dtype=np.uint8)
+                image = buffer.push(
+                    frame, reset=step == 0, timestamp=float(100 + step),
+                )
+                np.testing.assert_array_equal(
+                    image, np.full_like(frame, expected),
+                )
+                _check_equal(buffer.timestamp, float(100 + expected))
+                _check_equal(buffer.age, step - expected)
+
+    def test_policy_camera_effects_replay_and_change_only_policy_pixels(
+        self,
+    ) -> None:
+        """Check RGB channel order, falloff, and seeded compression."""
+        frame = np.full((5, 5, 3), 128, dtype=np.uint8)
+        effects = CameraEffects(CameraEffectsSettings(
+            white_balance_rgb=(1.5, 1.0, 0.5), vignette=0.5,
+        ))
+        output = effects.apply(frame)
+        np.testing.assert_array_equal(output[2, 2], [192, 128, 64])
+        np.testing.assert_array_equal(output[0, 0], [131, 87, 44])
+        np.testing.assert_array_equal(frame, np.full_like(frame, 128))
+
+        settings = EpisodeSettings(camera_effects=CameraEffectsSettings(
+            white_balance_rgb=(1.15, 1.0, 1.0),
+            noise_std_8bit=20, gamma=1.1, blur_radius_px=0.6,
+            jpeg_quality=40, seed=42,
+        ))
+        replay = EpisodeSettings.model_validate(
+            json.loads(settings.model_dump_json()),
+        )
+        assert settings.camera_effects is not None  # noqa: S101
+        assert replay.camera_effects == settings.camera_effects  # noqa: S101
+        first = CameraEffects(settings.camera_effects)
+        second = CameraEffects(replay.camera_effects)
+        frame = np.repeat(np.repeat(frame, 8, axis=0), 8, axis=1)
+        noisy = first.apply(frame)
+        np.testing.assert_array_equal(noisy, second.apply(frame))
+        assert float(noisy[..., 0].std()) > 1.0  # noqa: S101
+        assert not np.array_equal(noisy, first.apply(frame))  # noqa: S101
+
+    def test_decoded_rgb_calibration_matches_response_and_row_noise(
+        self,
+    ) -> None:
+        """Check interpolated response and row noise at two gains."""
+        rng = np.random.default_rng(16)
+        shape = (64, 24, 48, 3)
+        dark_level, bright_level = 48, 144
+        offsets = np.array([8.0, 12.0, 16.0])
+        channels = np.array([1.0, 1.5, 2.0])
+        fixed_pattern = 5 * (-1) ** np.arange(shape[2])[None, None, :, None]
+        for gain in (1.0, 2.0):
+            captures = {255: np.full(shape, 255, dtype=np.uint8)}
+            for level in (0, dark_level, bright_level):
+                row_noise = rng.normal(
+                    0, gain * np.sqrt(0.5 + level / 48), (*shape[:2], 1, 3),
+                )
+                pixel_noise = rng.normal(
+                    0, gain * np.sqrt((1 + level / 32) * channels), shape,
+                )
+                captures[level] = np.rint(np.clip(
+                    0.65 * gain * level + offsets + fixed_pattern
+                    + row_noise + pixel_noise, 0, 255,
+                )).astype(np.uint8)
+            settings = CameraEffectsSettings(
+                decoded_rgb_calibration=fit_decoded_rgb_calibration(
+                    captures, analog_gain=gain, exposure_s=0.01,
+                ),
+                seed=42,
+            )
+            replay = CameraEffects(CameraEffectsSettings.model_validate(
+                json.loads(settings.model_dump_json()),
+            ))
+            effects = CameraEffects(settings)
+            for level in (0, dark_level, 96, bright_level):
+                frame = np.full(shape[1:], level, dtype=np.uint8)
+                observed = np.stack([
+                    effects.apply(frame) for _ in range(shape[0])
+                ]).astype(np.float64)
+                np.testing.assert_allclose(
+                    observed.mean(axis=(0, 1, 2)),
+                    0.65 * gain * level + offsets, atol=0.25,
+                )
+                row_variance = gain**2 * (0.5 + level / 48)
+                pixel_variance = gain**2 * (1 + level / 32) * channels
+                np.testing.assert_allclose(
+                    observed.var(axis=0, ddof=1).mean(axis=(0, 1)),
+                    row_variance + pixel_variance, rtol=0.1, atol=0.4,
+                )
+                residual = observed - observed.mean(axis=0)
+                correction = shape[0] / (shape[0] - 1)
+                np.testing.assert_allclose(
+                    (residual[:, :, 1:] * residual[:, :, :-1]).mean(
+                        axis=(0, 1, 2),
+                    ) * correction, row_variance, rtol=0.1, atol=0.4,
+                )
+                np.testing.assert_allclose(
+                    (residual[:, 1:] * residual[:, :-1]).mean() * correction,
+                    0, atol=0.5,
+                )
+                if level == 0:
+                    np.testing.assert_array_equal(
+                        observed[0], replay.apply(frame),
+                    )
+                    np.testing.assert_array_equal(
+                        observed[1], replay.apply(frame),
+                    )
+                    _check_equal(
+                        np.array_equal(observed[0], observed[1]),
+                        expected=False,
+                    )
+                np.testing.assert_array_equal(
+                    frame, np.full_like(frame, level),
+                )
+
+    def test_decoded_rgb_calibration_rejects_incompatible_inputs(self) -> None:
+        """Reject mixed capture sizes and two sources of pixel noise."""
+        dark = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+        bright = np.full_like(dark, 255)
+        with pytest.raises(ValueError, match="share an image shape"):
+            fit_decoded_rgb_calibration(
+                {0: dark, 255: bright[:, :1]}, analog_gain=1, exposure_s=0.01,
+            )
+        with pytest.raises(ValueError, match="increase from 0 to 255"):
+            fit_decoded_rgb_calibration(
+                {32: dark, 255: bright}, analog_gain=1, exposure_s=0.01,
+            )
+        calibration = fit_decoded_rgb_calibration(
+            {0: dark, 255: bright}, analog_gain=1, exposure_s=0.01,
+        )
+        with pytest.raises(ValueError, match="not both"):
+            CameraEffectsSettings(
+                decoded_rgb_calibration=calibration, noise_std_8bit=5,
+            )
+
+    def test_sampled_settings_follow_each_replica_episode(  # noqa: PLR0915
+        self,
+    ) -> None:
+        """Reset only the completed slot's samples and delay."""
+        bridge, world_input, world_output = _make_environment(
+            _replica_manifest(),
+        )
+        first, second = bridge.vehicle_names
+        bright = CameraExposure(sensor="front_center", offset_ev=1.0)
+        dark = CameraExposure(sensor="front_center", offset_ev=-1.0)
+        sun = SunDirection(azimuth_deg=120, elevation_deg=35)
+        leds = EgoLedProfile(
+            front_intensity_scale=0.25,
+            rear_intensity_scale=0,
+            range_scale=0.5,
+        )
+        dynamics = VehicleDynamics(
+            motor_constant_left=26.2, motor_constant_right=28.0,
+            trim=0.1, command_delay_s=0.025,
+        )
+        profiles = (
+            ("sun_direction", sun), ("ego_leds", leds),
+            ("vehicle_dynamics", dynamics),
+        )
+        terminal_session, replay_session = 9, 13
+        for session in range(7, replay_session + 1):
+            x = 0.08 if session == replay_session else session / 100
+            observation = _vector_observation(
+                session, [first, second], (x, 2 * x),
+            )
+            exposure = {8: bright, 10: dark, 13: bright}.get(session)
+            if exposure is not None:
+                observation["entities"][first]["applied_camera_exposure"] = (
+                    exposure.model_dump()
+                )
+            if session in (8, replay_session):
+                for setting, profile in profiles:
+                    observation["entities"][first][f"applied_{setting}"] = (
+                        profile.model_dump()
+                    )
+            world_input.pending.append(observation)
+        start = EpisodeSettings(
+            camera_exposure=bright, observation_delay_steps=0,
+            sun_direction=sun, ego_leds=leds, vehicle_dynamics=dynamics,
+        )
+        delayed = EpisodeSettings(
+            observation_delay_steps=2,
+            camera_effects=CameraEffectsSettings(
+                white_balance_rgb=(1.5, 1.0, 1.0),
+            ),
+        )
+        restarted = EpisodeSettings(
+            camera_exposure=dark,
+            camera_effects=CameraEffectsSettings(
+                decoded_rgb_calibration=DecodedRgbCalibration(
+                    analog_gain=2.0, exposure_s=0.01, points=tuple(
+                        DecodedRgbCalibrationPoint(
+                            input_level_8bit=level,
+                            mean_rgb_8bit=(level, level, level),
+                            pixel_std_rgb_8bit=(4, 0, 0),
+                            row_std_rgb_8bit=(2, 0, 0),
+                        )
+                        for level in (0, 255)
+                    ),
+                ),
+                seed=42,
+            ),
+            frame_delivery=FrameDeliverySettings(
+                period_steps=2, jitter_steps=0, drop_probability=1.0,
+                max_consecutive_drops=1,
+            ),
+        )
+        sampler = Mock(side_effect=[start, delayed, restarted])
+        identity = {
+            "manifest_sha256": "a" * 64,
+            "route_shape_sha256": "b" * 64,
+        }
+        layers = {"tile_info": {"data": {
+            name.rpartition("/")[0]: identity for name in (first, second)
+        }}}
+        module = "gym_duckiematrix.db21j_vector_env"
+        with (
+            patch(f"{module}.GymEnvironment", return_value=bridge),
+            patch(f"{module}._read_map_layers", return_value=layers),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+            patch(f"{module}.LanePositionCalculator"),
+            patch(f"{module}.JPEG.decode", side_effect=self._frame),
+            patch(
+                f"{module}._lane_reward",
+                side_effect=[(-10.0, True), (1.0, False)] + [(2.0, False)] * 5,
+            ),
+        ):
+            env = DuckiematrixDB21JVectorEnv(
+                port=9501, episode_sampler=sampler,
+                replica_namespace="engine_0",
+            )
+            self.addCleanup(env.close)
+            images, initial = env.reset(seed=42)
+            np.testing.assert_array_equal(
+                images[:, 0, 0], [[8, 8, 8], [12, 8, 8]],
+            )
+            records = initial["domain_randomization"]
+            _check_equal(records[0]["settings"], start.model_dump())
+            _check_equal(records[0]["session_id"], 8)
+            _check_equal(records[0]["scenario"]["source_map"], "loop")
+            _check_equal(records[0]["scenario"]["manifest_sha256"], "a" * 64)
+            commands = world_output.published[-1]["entities"]
+            exposure_key = "state_reset_camera_exposure"
+            _check_equal(commands[first][exposure_key], bright.model_dump())
+            _check_equal(exposure_key in commands[second], expected=False)
+            for setting, profile in profiles:
+                key = f"state_reset_{setting}"
+                _check_equal(commands[first][key], profile.model_dump())
+                _check_equal(key in commands[second], expected=False)
+
+            actions = np.zeros((2, 2), dtype=np.float32)
+            first_slot_frames = []
+            for session, pixels, ages, expected_reward, resets in (
+                (9, [9, 8], [0, 1], [-10, 1], [False, False]),
+                (10, [10, 8], [0, 2], [0, 2], [True, False]),
+                (11, [10, 9], [1, 2], [2, 2], [False, False]),
+                (12, [10, 10], [2, 2], [2, 2], [False, False]),
+            ):
+                frames, rewards, terminated, truncated, info = env.step(
+                    actions,
+                )
+                np.testing.assert_array_equal(frames[:, 0, 0, 1], pixels)
+                _check_equal(frames[1, 0, 0, 0], round(1.5 * pixels[1]))
+                first_slot_frames.append(frames[0].copy())
+                np.testing.assert_array_equal(
+                    info["observation_age_steps"], ages,
+                )
+                np.testing.assert_array_equal(
+                    info["observation_capture_timestamp_s"], pixels,
+                )
+                np.testing.assert_array_equal(info["reset_mask"], resets)
+                np.testing.assert_array_equal(rewards, expected_reward)
+                np.testing.assert_array_equal(
+                    terminated, [session == terminal_session, False],
+                )
+                np.testing.assert_array_equal(truncated, [False, False])
+                np.testing.assert_allclose(
+                    info["pose"][:, 0], [session / 100, session / 50],
+                )
+                if any(resets):
+                    reset_record, sibling = info["domain_randomization"]
+                    _check_equal(
+                        reset_record["settings"], restarted.model_dump(),
+                    )
+                    _check_equal(sibling, None)
+                    commands = world_output.published[-1]["entities"]
+                    for setting, _ in profiles:
+                        key = f"state_reset_{setting}"
+                        _check_equal(key in commands[first], expected=False)
+                        _check_equal(key in commands[second], expected=False)
+                else:
+                    _check_equal(
+                        "domain_randomization" in info, expected=False,
+                    )
+
+            _, noisy_reset, held_one, held_two = first_slot_frames
+            _check_equal(
+                np.array_equal(noisy_reset[..., 0], noisy_reset[..., 1]),
+                expected=False,
+            )
+            np.testing.assert_array_equal(held_one, noisy_reset)
+            np.testing.assert_array_equal(held_two, noisy_reset)
+            replay_options = {
+                "poses": [item["pose"] for item in records],
+                "episode_settings": [item["settings"] for item in records],
+            }
+            with pytest.raises(ValueError, match="scenario manifest"):
+                env.reset(options={
+                    **replay_options, "scenario_manifest_sha256": "c" * 64,
+                })
+            images, replay = env.reset(options={
+                **replay_options, "scenario_manifest_sha256": "a" * 64,
+            })
+            np.testing.assert_array_equal(
+                images[:, 0, 0], [[13, 13, 13], [20, 13, 13]],
+            )
+            np.testing.assert_array_equal(replay["pose"], initial["pose"])
+            replay_commands = world_output.published[-1]["entities"]
+            for setting, profile in profiles:
+                key = f"state_reset_{setting}"
+                _check_equal(replay_commands[first][key], profile.model_dump())
+            _check_equal(
+                [item.args[0] for item in sampler.call_args_list],
+                [
+                    EpisodeSeed(42, "engine_0/environment_0", 0),
+                    EpisodeSeed(42, "engine_0/environment_1", 0),
+                    EpisodeSeed(42, "engine_0/environment_0", 1),
+                ],
+            )
+
+    def test_sampled_reset_rejects_unconfirmed_settings(self) -> None:
+        """A usable image alone cannot complete a profiled reset."""
+        module = "gym_duckiematrix.db21j_vector_env"
+        for label, settings in (
+            (
+                "camera exposure",
+                EpisodeSettings(
+                    camera_exposure=CameraExposure(
+                        sensor="front_center",
+                        offset_ev=0.0,
+                    ),
+                ),
+            ),
+            (
+                "ego LEDs",
+                EpisodeSettings(
+                    ego_leds=EgoLedProfile(
+                        front_intensity_scale=0,
+                        rear_intensity_scale=0,
+                        range_scale=1,
+                    ),
+                ),
+            ),
+            (
+                "vehicle dynamics",
+                EpisodeSettings(
+                    vehicle_dynamics=VehicleDynamics(
+                        motor_constant_left=26.2,
+                        motor_constant_right=28.0,
+                        trim=0.1,
+                        command_delay_s=0.025,
+                    ),
+                ),
+            ),
+        ):
+            bridge, world_input, _ = _make_environment(_replica_manifest())
+            for session in (7, 8):
+                world_input.pending.append(
+                    _vector_observation(
+                        session, bridge.vehicle_names, (0.0, 0.0),
+                    ),
+                )
+            with (
+                self.subTest(setting=label),
+                patch(f"{module}.GymEnvironment", return_value=bridge),
+                patch(f"{module}._read_map_layers", return_value={}),
+                patch(f"{module}._read_step_seconds", return_value=0.05),
+                patch(f"{module}.MapInterpreter"),
+                patch(f"{module}.LanePositionCalculator"),
+                patch(
+                    f"{module}.JPEG.decode", side_effect=self._frame,
+                ) as decode,
+            ):
+                env = DuckiematrixDB21JVectorEnv(
+                    episode_sampler=Mock(return_value=settings),
+                )
+                self.addCleanup(env.close)
+                with pytest.raises(
+                    RuntimeError, match=f"did not confirm {label}",
+                ):
+                    env.reset(seed=42)
+                _check_equal(
+                    [item.args[0] for item in decode.call_args_list],
+                    [b"\x07", b"\x07"],
+                )
+
     def test_scalar_rejects_replicas_before_creating_components(self) -> None:
         """Direct replicated users to the single global batch bridge."""
         for manifest, entity_name in (
@@ -340,6 +1109,10 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             patch("gym_duckiematrix.db21j_env.DB21J"),
             patch("gym_duckiematrix.db21j_env.DTPSWorldInput"),
             patch("gym_duckiematrix.db21j_env.DTPSWorldOutput"),
+            patch(
+                "gym_duckiematrix.db21j_env._read_step_seconds",
+                return_value=0.05,
+            ),
             patch("gym_duckiematrix.db21j_env.MapInterpreter"),
             patch("gym_duckiematrix.db21j_env.import_module") as importer,
         ):
@@ -380,6 +1153,62 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                     np.testing.assert_array_equal(environment.render(), image)
             importer.assert_not_called()
 
+    def test_scalar_delay_does_not_delay_render_or_reset(self) -> None:
+        """Keep rendering live and clear history at reset."""
+        module = "gym_duckiematrix.db21j_env"
+        with (
+            patch(f"{module}.DB21J"),
+            patch(f"{module}.DTPSWorldInput"),
+            patch(f"{module}.DTPSWorldOutput"),
+            patch(f"{module}._read_step_seconds", return_value=0.05),
+            patch(f"{module}.MapInterpreter"),
+        ):
+            env = DuckiematrixDB21JEnv(
+                observation_delay_steps=1, render_mode="rgb_array",
+            )
+        frames = iter((10, 11, 12, 20, 21))
+
+        def receive() -> None:
+            frame = np.full((2, 2, 3), next(frames), dtype=np.uint8)
+            env._observation = frame  # noqa: SLF001
+            env._pose = Mock()  # noqa: SLF001
+
+        try:
+            with patch.multiple(
+                env,
+                _session_id=7,
+                _wait_for_world_state=Mock(side_effect=receive),
+                _publish_world_output=Mock(),
+                _get_reward=Mock(return_value=(1.0, False)),
+            ):
+                obs, info = env.reset()
+                _check_equal(
+                    (obs[0, 0, 0], info["observation_age_steps"]), (10, 0),
+                )
+                action = np.zeros(2, dtype=np.float32)
+                for pixel, live in ((10, 11), (11, 12)):
+                    obs, reward, _, _, info = env.step(action)
+                    _check_equal(
+                        (obs[0, 0, 0], info["observation_age_steps"], reward),
+                        (pixel, 1, 1.0),
+                    )
+                    rendered = env.render()
+                    if rendered is None:
+                        pytest.fail("Expected a live RGB frame.")
+                    np.testing.assert_array_equal(
+                        rendered, np.full((2, 2, 3), live),
+                    )
+                obs, info = env.reset()
+                _check_equal(
+                    (obs[0, 0, 0], info["observation_age_steps"]), (20, 0),
+                )
+                obs, _, _, _, info = env.step(action)
+                _check_equal(
+                    (obs[0, 0, 0], info["observation_age_steps"]), (20, 1),
+                )
+        finally:
+            env.close()
+
     def test_db21j_clips_actions_and_rejects_invalid_values(self) -> None:
         """Bound motor commands and reject malformed values."""
         environment = DuckiematrixDB21JEnv.__new__(DuckiematrixDB21JEnv)
@@ -405,7 +1234,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
         with patch.multiple(
             environment, create=True,
             _publish_world_output=publish, _wait_for_world_state=Mock(),
-            _session_id=1, _observation=None, _pose=None,
+            _session_id=1, _observation=None, _pose=None, _pose_source="world",
         ):
             environment.reset(
                 options={"pose": {"x": 1.3, "y": 0.42, "yaw": math.pi / 2}},
@@ -423,12 +1252,14 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 pytest.fail("A reset with a pose must set the reset flag.")
             stored = {
                 "timestamp": 3.0,
+                "source": "world",
                 "position": {"x": 0.5, "y": 0.6, "z": 0.0},
                 "rotation": {"w": 0.0, "x": 0.0, "y": 0.0, "z": 1.0},
             }
             environment.reset(options={"pose": stored})
             pose = publish.call_args.kwargs["reset_pose"]
             _check_equal((pose.position.x, pose.rotation.z), (0.5, 1.0))
+            _check_equal(pose.source, "world")
             environment.reset(options={"pose": pose})
             _check_equal(publish.call_args.kwargs["reset_pose"], pose)
             environment.reset()
@@ -437,6 +1268,10 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             for bad in ({"x": 1.0, "y": 2.0}, (1.0, 2.0, 0.0), "home"):
                 with pytest.raises(ValueError, match="'pose' reset option"):
                     environment.reset(options={"pose": bad})
+            with pytest.raises(ValueError, match="reported frame"):
+                environment.reset(options={
+                    "pose": {**stored, "source": "camera"},
+                })
             publish.assert_not_called()
 
     def test_db21j_reset_rejects_degenerate_poses(self) -> None:
@@ -484,7 +1319,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             environment, create=True,
             robot=robot, _world_output=world_output,
             _entity_name="map_0/vehicle_0", _wait_for_world_state=Mock(),
-            _session_id=1, _observation=None, _pose=None,
+            _session_id=1, _observation=None, _pose=None, _pose_source="world",
         ):
             environment.reset(
                 options={"pose": {"x": 1.3, "y": 0.42, "yaw": -2.0}},
@@ -536,6 +1371,10 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 patch("gym_duckiematrix.db21j_env.DB21J"),
                 patch("gym_duckiematrix.db21j_env.DTPSWorldInput") as inputs,
                 patch("gym_duckiematrix.db21j_env.DTPSWorldOutput"),
+                patch(
+                    "gym_duckiematrix.db21j_env._read_step_seconds",
+                    return_value=0.05,
+                ),
                 patch("gym_duckiematrix.db21j_env.MapInterpreter"),
                 patch(
                     "gym_duckiematrix.db21j_env.JPEG.decode",
@@ -627,6 +1466,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                     _pose=pose,
                     _previous_pose=previous_pose,
                     _lane_position_calculator=calculator,
+                    _step_seconds=1.0,
                     _observation=np.zeros((1, 1, 3), dtype=np.uint8),
                     _publish_world_output=Mock(),
                     _wait_for_world_state=Mock(),
@@ -640,6 +1480,77 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                     pytest.fail(f"Lane reward is incorrect for {tile!r}.")
                 if terminated or truncated:
                     pytest.fail(f"On-lane travel terminated on {tile!r}.")
+
+    def test_db21j_reward_uses_signed_motion_and_simulated_time(self) -> None:
+        """Score signed lane velocity independently of capture time."""
+        fixture_path = Path(__file__).with_name("embedded_map_fixture.json")
+        calculator = LanePositionCalculator(
+            MapInterpreter(json.loads(fixture_path.read_text())),
+        )
+        env = DuckiematrixDB21JEnv.__new__(DuckiematrixDB21JEnv)
+        env._lane_position_calculator = calculator  # noqa: SLF001
+        env._step_seconds = 0.05  # noqa: SLF001
+        pose: _LanePose = {
+            "timestamp": 2.0,
+            "position": {"x": 0.88, "y": 0.1755, "z": 0.0},
+            "rotation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+        }
+        for x, y, interval, expected in (
+            (0.87, 0.1755, 0.05, 0.2),
+            (0.87, 0.1755, 0.20, 0.2),
+            (0.89, 0.1755, 0.05, -0.2),
+            (0.88, 0.1855, 0.05, 0.0),
+        ):
+            previous: _LanePose = {
+                **pose,
+                "timestamp": 2.0 - interval,
+                "position": {"x": x, "y": y, "z": 0.0},
+            }
+            with self.subTest(x=x, y=y, capture_interval=interval):
+                reward, ended = env._get_reward(pose, previous)  # noqa: SLF001
+                _check_equal(reward, pytest.approx(expected, abs=1e-8))
+                _check_equal(ended, expected=False)
+
+    def test_db21j_waits_for_engine_clock(self) -> None:
+        """Allow late publication, but stop waiting at the deadline."""
+        module = "gym_duckiematrix.db21j_env"
+        with patch(f"{module}.DTPS.get_connector") as get_connector:
+            connector = get_connector.return_value
+            connector.arun.side_effect = _read_dtps
+            clock = connector.context.navigate.return_value
+            clock.data_get = AsyncMock(side_effect=[
+                NoSuchTopic(),
+                RawData.simple_string(""),
+                RawData.cbor_from_native_object({"data": 0.05}),
+            ])
+            _check_equal(_read_step_seconds("engine.test", 7601, 0.08), 0.05)
+            connector.context.navigate.assert_called_once_with(
+                "map", "delta_time",
+            )
+            clock.data_get.side_effect = NoSuchTopic
+            with pytest.raises(TimeoutError, match="map/delta_time"):
+                _read_step_seconds("engine.test", 7601, 0.02)
+
+    def test_db21j_rejects_invalid_step_duration(self) -> None:
+        """Reject malformed or out-of-range clock data."""
+        module = "gym_duckiematrix.db21j_env"
+        with patch(f"{module}.DTPS.get_connector") as get_connector:
+            connector = get_connector.return_value
+            connector.arun.side_effect = _read_dtps
+            clock = connector.context.navigate.return_value
+            clock.data_get = AsyncMock()
+            for reading in (
+                {}, {"data": 0.0}, {"data": float("nan")}, {"data": True},
+                {"data": 10**400},
+            ):
+                clock.data_get.return_value = RawData.cbor_from_native_object(
+                    reading,
+                )
+                with (
+                    self.subTest(reading=reading),
+                    pytest.raises(ValueError, match="map/delta_time"),
+                ):
+                    _read_step_seconds("engine.test", 7601, 0.1)
 
     def test_db21j_world_state_wait_has_deadline(self) -> None:
         """Report a world-state timeout without waiting forever."""
@@ -689,6 +1600,26 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                 pytest.raises(ValueError, match="image and pose"),
             ):
                 environment.reset()
+
+    def test_db21j_rejects_skipped_world_state(self) -> None:
+        """Do not score displacement across a missing Gym session."""
+        environment = DuckiematrixDB21JEnv.__new__(DuckiematrixDB21JEnv)
+        world_input = _FakeWorldInput()
+        world_input.pending.extend([{"session_id": 10}, {"session_id": 12}])
+        consume = Mock(return_value=True)
+        with (
+            patch.multiple(
+                environment, create=True,
+                _world_input=world_input, _session_id=10, _timeout=0.1,
+                _publish_world_output=Mock(), _consume_world_input=consume,
+                _observation=None, _pose=None,
+            ),
+            pytest.raises(
+                RuntimeError, match="Expected Gym session 11, got 12",
+            ),
+        ):
+            environment.step(np.zeros(2))
+        consume.assert_not_called()
 
     def test_db21j_map_timeout_cleans_up_components(self) -> None:
         """Stop components when a map read times out."""
@@ -895,11 +1826,19 @@ class GymEnvironmentSessionTests(unittest.TestCase):
                         return_value=(["vehicle_a"], []),
                     ),
                     patch("gym_duckiematrix.db21j_env.DB21J"),
+                    patch(
+                        "gym_duckiematrix.db21j_env._read_step_seconds",
+                        return_value=0.05,
+                    ) as read_step_seconds,
                     patch("gym_duckiematrix.db21j_env.MapInterpreter"),
                 ):
                     environment_cls(
                         shm_path=shm_base, host="engine.test", port=7601,
                     )
+                    if environment_cls is DuckiematrixDB21JEnv:
+                        read_step_seconds.assert_called_once_with(
+                            "engine.test", 7601, 10.0,
+                        )
                 for factory, suffix in (
                     (input_factory, ".world_input"),
                     (output_factory, ".world_output"),
@@ -1144,12 +2083,12 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             },
         }
         calculator = Mock()
-        calculator.get_lane_pos2.return_value = (
-            SimpleNamespace(dist=0.0, dot_dir=1.0)
+        calculator.closest_curve_point.return_value = (
+            np.array([0.2, 0.0, 1.6]), np.array([0.0, 0.0, 1.0]),
         )
         previous_pose = dict(pose)
         previous_pose["timestamp"] = 1.0
-        previous_pose["position"] = {"x": 0.1, "y": 1.6, "z": 0.0}
+        previous_pose["position"] = {"x": 0.2, "y": 1.5, "z": 0.0}
         observation = np.zeros((1, 1, 3), dtype=np.uint8)
         action = np.zeros(2)
         with patch.multiple(
@@ -1158,6 +2097,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             _pose=pose,
             _previous_pose=previous_pose,
             _lane_position_calculator=calculator,
+            _step_seconds=1.0,
             _observation=observation,
             _publish_world_output=Mock(),
             _wait_for_world_state=Mock(),
@@ -1168,7 +2108,7 @@ class GymEnvironmentSessionTests(unittest.TestCase):
             )
         if not math.isclose(reward, 0.1) or terminated or truncated:
             pytest.fail("World-frame motion changed the lane reward.")
-        arguments = calculator.get_lane_pos2.call_args.args
+        arguments = calculator.closest_curve_point.call_args.args
         coordinates = arguments[0].tolist()
         _check_equal(coordinates, [0.2, 0.0, 1.6])
         if not math.isclose(arguments[1], -math.pi / 2):

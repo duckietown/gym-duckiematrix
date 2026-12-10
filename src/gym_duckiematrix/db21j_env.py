@@ -4,14 +4,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
 from collections.abc import Mapping
 from importlib import import_module
+from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from dtps_http.exceptions import NoSuchTopic
+from duckietown.sdk.middleware.dtps.base import DTPS
 from duckietown.sdk.middleware.dtps.components import (
     DTPSWorldInput,
     DTPSWorldOutput,
@@ -22,7 +26,6 @@ from duckietown.sdk.utils.jpeg import JPEG
 from duckietown.sdk.utils.lane_position import (
     LanePositionCalculator,
     MapInterpreter,
-    NotInLane,
 )
 from duckietown_messages.geometry_3d import (
     Position,
@@ -31,14 +34,23 @@ from duckietown_messages.geometry_3d import (
 )
 from gymnasium import Env, spaces
 
-from gym_duckiematrix.utils import quaternion_to_euler_angles
+from gym_duckiematrix._observation_delay import (
+    FrameDelay,
+)
+from gym_duckiematrix._observation_delay import (
+    observation_delay_steps as _validate_delay,
+)
+from gym_duckiematrix.utils import (
+    quaternion_to_euler_angles,
+    require_next_gym_session,
+    world_entity_output_to_native,
+)
 
 if TYPE_CHECKING:
     from types import ModuleType
 
     from duckietown.sdk.middleware.base import WorldInput, WorldOutput
-    from duckietown_messages.colors import RGBA
-    from duckietown_messages.simulation import WorldEntityOutput
+    from duckietown.sdk.robots.generic_vehicle import GenericVehicle
     from matplotlib.figure import Figure
     from matplotlib.image import AxesImage
 
@@ -48,6 +60,11 @@ _GYM_WORLD_TOPIC_NAME = "gym"
 DEFAULT_CAMERA_WIDTH = 640
 DEFAULT_CAMERA_HEIGHT = 480
 _ACTION_SIZE = 2
+_PWM_SCALE = 0.4
+_OFF_ROAD_PENALTY = -10.0
+_logger = logging.getLogger(__name__)
+
+type _LanePose = dict[str, dict[str, float] | float]
 
 
 def _validated_reset_pose(pose: Transformation) -> Transformation:
@@ -76,7 +93,167 @@ def _validated_reset_pose(pose: Transformation) -> Transformation:
         )
         raise ValueError(message)
     return pose
-_logger = logging.getLogger(__name__)
+
+
+def _reset_pose_from_option(pose: object) -> Transformation:
+    """Parse a transformation, position/quaternion, or planar pose."""
+    if isinstance(pose, Transformation):
+        return _validated_reset_pose(pose)
+    if isinstance(pose, Mapping):
+        source = pose.get("source")
+        if source is not None and not isinstance(source, str):
+            message = "The 'pose' reset option source must be a frame name."
+            raise ValueError(message)
+        if "position" in pose:
+            position = pose["position"]
+            rotation = pose.get("rotation") or {"w": 1.0}
+            return _validated_reset_pose(
+                Transformation(
+                    source=source,
+                    position=Position(
+                        x=float(position["x"]),
+                        y=float(position["y"]),
+                        z=float(position.get("z", 0.0)),
+                    ),
+                    rotation=Quaternion(
+                        w=float(rotation.get("w", 1.0)),
+                        x=float(rotation.get("x", 0.0)),
+                        y=float(rotation.get("y", 0.0)),
+                        z=float(rotation.get("z", 0.0)),
+                    ),
+                ),
+            )
+        if {"x", "y", "yaw"} <= pose.keys():
+            x = float(pose["x"])
+            y = float(pose["y"])
+            z = float(pose.get("z", 0.0))
+            yaw = float(pose["yaw"])
+            if not all(math.isfinite(v) for v in (x, y, z, yaw)):
+                message = (
+                    "The 'pose' reset option must be finite; got "
+                    f"x={x}, y={y}, z={z}, yaw={yaw}."
+                )
+                raise ValueError(message)
+            half_yaw = 0.5 * yaw
+            return _validated_reset_pose(
+                Transformation(
+                    source=source,
+                    position=Position(x=x, y=y, z=z),
+                    rotation=Quaternion(
+                        w=math.cos(half_yaw),
+                        x=0.0,
+                        y=0.0,
+                        z=math.sin(half_yaw),
+                    ),
+                ),
+            )
+    message = (
+        "The 'pose' reset option must be a Transformation, a mapping "
+        "with 'position' (and 'rotation'), or a mapping with 'x', 'y' "
+        f"and 'yaw'; got {pose!r}."
+    )
+    raise ValueError(message)
+
+
+def _require_reset_pose_frame(
+    pose: Transformation | None, frame: str | None,
+) -> None:
+    if pose is not None and pose.source not in (None, frame):
+        message = (
+            f"Reset pose must use the Engine's reported frame {frame!r}, "
+            f"not {pose.source!r}."
+        )
+        raise ValueError(message)
+
+
+def _read_map_layers(
+    vehicle: GenericVehicle, timeout: float,
+) -> dict[str, dict]:
+    layers = {}
+    for name, component in (
+        ("frames", vehicle.map_frames),
+        ("tiles", vehicle.map_tiles),
+        ("tile_info", vehicle.map_tile_info),
+    ):
+        layer = component.get(block=True, clean_up=True, timeout=timeout)
+        if layer is None:
+            message = f"Timed out waiting for map layer {name!r}."
+            raise TimeoutError(message)
+        layers[name] = layer
+    return layers
+
+
+def _read_step_seconds(host: str, port: int, timeout: float) -> float:
+    connector = DTPS.get_connector(host, port)
+    clock = connector.context.navigate("map", "delta_time")
+    retry_interval = min(0.1, timeout / 10)
+
+    async def read_message() -> object:
+        while True:
+            try:
+                data = await clock.data_get()
+            except NoSuchTopic:
+                data = None
+            if data is not None and data.content:
+                return data.get_as_native_object()
+            await asyncio.sleep(retry_interval)
+
+    try:
+        reading: object = connector.arun(
+            read_message(), block=True, timeout=timeout,
+        )
+    except TimeoutError as error:
+        message = (
+            "Timed out waiting for Engine map/delta_time. "
+            "Ensure the Engine is running in Gym mode."
+        )
+        raise TimeoutError(message) from error
+    if not isinstance(reading, dict) or "data" not in reading:
+        message = "Engine map/delta_time must contain a 'data' field."
+        raise ValueError(message)
+    seconds: object = reading["data"]
+    if (
+        not isinstance(seconds, (float, int)) or isinstance(seconds, bool)
+        or not 0 < seconds <= float_info.max
+    ):
+        message = "Engine map/delta_time must be a positive, finite number."
+        raise ValueError(message)
+    return float(seconds)
+
+
+def _lane_coordinates(pose: _LanePose) -> tuple[np.ndarray, float]:
+    position, rotation = pose["position"], pose["rotation"]
+    if not isinstance(position, dict) or not isinstance(rotation, dict):
+        message = "Lane geometry requires position and rotation dictionaries."
+        raise TypeError(message)
+    # The lane calculator uses (x, up, y), with the opposite yaw sign.
+    xyz = np.array([position[axis] for axis in "xzy"])
+    _, _, yaw = quaternion_to_euler_angles(
+        (rotation["w"], rotation["x"], rotation["y"], rotation["z"]),
+    )
+    return xyz, -yaw
+
+
+def _lane_reward(
+    calculator: LanePositionCalculator,
+    pose: _LanePose,
+    previous_pose: _LanePose,
+    *,
+    step_seconds: float,
+    out_of_road_penalty: float = _OFF_ROAD_PENALTY,
+) -> tuple[float, bool]:
+    xyz, heading = _lane_coordinates(pose)
+    previous_position = previous_pose["position"]
+    if not isinstance(previous_position, dict):
+        message = "Lane reward requires a previous position dictionary."
+        raise TypeError(message)
+    previous_xyz = np.array([previous_position[axis] for axis in "xzy"])
+    point, tangent = calculator.closest_curve_point(xyz, heading)
+    if point is None or tangent is None:
+        return out_of_road_penalty, True
+    lane_speed = np.dot(xyz - previous_xyz, tangent) / step_seconds
+    lateral_error = np.dot(xyz - point, np.cross((0, 1, 0), tangent))
+    return float(lane_speed - 10 * abs(lateral_error)), False
 
 
 class DuckiematrixDB21JEnv(Env):
@@ -84,16 +261,19 @@ class DuckiematrixDB21JEnv(Env):
 
     _entity_name: str
     _figure: Figure | None
+    _frame_delay: FrameDelay | None = None
     _lane_position_calculator: LanePositionCalculator
     _map_interpreter: MapInterpreter
     _observation: np.ndarray | None
     _observation_received: bool
-    _out_of_road_penalty: float
-    _pose: dict[str, dict | float] | None
+    _out_of_road_penalty = _OFF_ROAD_PENALTY
+    _pose: _LanePose | None
     _pose_received: bool
-    _previous_pose: dict[str, dict[str, float] | float] | None
+    _pose_source: str | None
+    _previous_pose: _LanePose | None
     _session_id: int | None
     _shutdown: bool
+    _step_seconds: float
     _timeout: float
     _window: AxesImage | None
     _pyplot: ModuleType | None
@@ -102,10 +282,10 @@ class DuckiematrixDB21JEnv(Env):
     action_space: spaces.Box
     observation_space: spaces.Box
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         entity_name: str = "map_0/vehicle_0",
-        out_of_road_penalty: float = -10,
+        out_of_road_penalty: float = _OFF_ROAD_PENALTY,
         *,
         timeout: float = 10.0,
         camera_width: int | np.integer[Any] = DEFAULT_CAMERA_WIDTH,
@@ -114,6 +294,7 @@ class DuckiematrixDB21JEnv(Env):
         shm_path: str | None = None,
         host: str = _ENGINE_HOST,
         port: int = _ENGINE_PORT,
+        observation_delay_steps: int = 0,
     ) -> None:
         """Duckiematrix DB21J environment.
 
@@ -122,8 +303,9 @@ class DuckiematrixDB21JEnv(Env):
             Defaults to `"map_0/vehicle_0"`.
             out_of_road_penalty (float, optional): The penalty for being
             out of the road. Defaults to `-10`.
-            timeout: Positive deadline in seconds for each map layer and
-                world-state wait. Defaults to 10 seconds.
+            timeout: Positive deadline in seconds for each map layer,
+                simulation step duration, and world-state wait.
+                Defaults to 10 seconds.
             camera_width: Expected image width from the renderer.
             camera_height: Expected image height from the renderer.
             render_mode: ``human`` opens a window lazily; ``rgb_array``
@@ -131,6 +313,8 @@ class DuckiematrixDB21JEnv(Env):
             shm_path: SHM base path; None selects network DTPS.
             host: Engine host for discovery, map and world transports.
             port: Engine DTPS port. Defaults to 7501.
+            observation_delay_steps: Delay policy images by this many
+                simulation steps. Zero preserves immediate observations.
 
         """
         if not math.isfinite(timeout) or timeout <= 0:
@@ -154,6 +338,8 @@ class DuckiematrixDB21JEnv(Env):
         if shm_path is not None and not shm_path.strip():
             message = "shm_path must be nonempty or None."
             raise ValueError(message)
+        delay = _validate_delay(observation_delay_steps)
+        self._frame_delay = FrameDelay(delay) if delay else None
         environments = discover_environments(host, port)
         if environments or entity_name.startswith("environment_"):
             message = (
@@ -172,7 +358,7 @@ class DuckiematrixDB21JEnv(Env):
         self._session_id = None
         self._observation = None
         self._observation_received = False
-        self._pose = None
+        self._pose, self._pose_source = None, None
         self._pose_received = False
         self.robot = DB21J(
             entity_name, simulated=True, gym_mode=True, host=host, port=port,
@@ -192,7 +378,8 @@ class DuckiematrixDB21JEnv(Env):
                 (camera_height, camera_width, 3),
                 np.uint8,
             )
-            map_data = self._read_map()
+            map_data = _read_map_layers(self.robot, self._timeout)
+            self._step_seconds = _read_step_seconds(host, port, self._timeout)
             tile_map_key, _, _ = entity_name.rpartition("/")
             self._map_interpreter = MapInterpreter(
                 map_data, tile_map_key=tile_map_key or "map_0",
@@ -205,24 +392,6 @@ class DuckiematrixDB21JEnv(Env):
             raise
         self._out_of_road_penalty = out_of_road_penalty
         self._previous_pose = None
-
-    def _read_map(self) -> dict[str, dict]:
-        layers = {}
-        for name, component in (
-            ("frames", self.robot.map_frames),
-            ("tiles", self.robot.map_tiles),
-            ("tile_info", self.robot.map_tile_info),
-        ):
-            layer = component.get(
-                block=True,
-                clean_up=True,
-                timeout=self._timeout,
-            )
-            if layer is None:
-                message = f"Timed out waiting for map layer {name!r}."
-                raise TimeoutError(message)
-            layers[name] = layer
-        return layers
 
     @staticmethod
     def _make_world_input(
@@ -256,136 +425,17 @@ class DuckiematrixDB21JEnv(Env):
             shm_only=shm_path is not None,
         )
 
-    @staticmethod
-    def _rgba_to_native(rgba: RGBA) -> dict[str, float]:
-        return {
-            "r": rgba.r,
-            "g": rgba.g,
-            "b": rgba.b,
-            "a": rgba.a,
-        }
+    def _get_info(self) -> dict[str, Any]:
+        if self._frame_delay is None:
+            return {}
+        return {"observation_age_steps": self._frame_delay.age}
 
-    @classmethod
-    def _world_entity_output_to_native(
-        cls,
-        entity_output: WorldEntityOutput,
-    ) -> dict[str, Any]:
-        payload = {}
-        differential_pwm = entity_output.differential_pwm
-        if differential_pwm is not None:
-            payload["differential_pwm"] = {
-                "left": differential_pwm.left,
-                "right": differential_pwm.right,
-            }
-        car_lights = entity_output.car_lights
-        if car_lights is not None:
-            payload["car_lights"] = {
-                "front_left": cls._rgba_to_native(car_lights.front_left),
-                "front_right": cls._rgba_to_native(car_lights.front_right),
-                "back_left": cls._rgba_to_native(car_lights.back_left),
-                "back_right": cls._rgba_to_native(car_lights.back_right),
-            }
-        state_reset_flag = entity_output.state_reset_flag
-        if state_reset_flag is not None:
-            payload["state_reset_flag"] = {
-                "data": state_reset_flag.data,
-            }
-        state_reset_pose = entity_output.state_reset_pose
-        if state_reset_pose is not None:
-            position = state_reset_pose.position
-            rotation = state_reset_pose.rotation
-            payload["state_reset_pose"] = {
-                "position": {
-                    "x": position.x,
-                    "y": position.y,
-                    "z": position.z,
-                },
-                "rotation": {
-                    "w": rotation.w,
-                    "x": rotation.x,
-                    "y": rotation.y,
-                    "z": rotation.z,
-                },
-            }
-            if state_reset_pose.source is not None:
-                payload["state_reset_pose"]["source"] = state_reset_pose.source
-        return payload
-
-    @staticmethod
-    def _reset_pose_from_option(pose: object) -> Transformation:
-        """Read the ``pose`` reset option.
-
-        Accepted forms, all in the frame and convention of the pose the
-        engine reports:
-
-        - a ``Transformation``;
-        - a mapping with ``position`` (``x``, ``y``, ``z``) and
-          ``rotation`` (quaternion ``w``, ``x``, ``y``, ``z``), as the
-          environment stores the robot's pose;
-        - a mapping with ``x``, ``y``, ``yaw`` (rad) and optionally
-          ``z`` (default 0): a robot standing on the ground.
-
-        Raises:
-            ValueError: If ``pose`` is none of those forms, holds a
-            non-finite number, or has an all-zero quaternion.
-
-        """
-        if isinstance(pose, Transformation):
-            return _validated_reset_pose(pose)
-        if isinstance(pose, Mapping):
-            if "position" in pose:
-                position = pose["position"]
-                rotation = pose.get("rotation") or {"w": 1.0}
-                return _validated_reset_pose(
-                    Transformation(
-                        position=Position(
-                            x=float(position["x"]),
-                            y=float(position["y"]),
-                            z=float(position.get("z", 0.0)),
-                        ),
-                        rotation=Quaternion(
-                            w=float(rotation.get("w", 1.0)),
-                            x=float(rotation.get("x", 0.0)),
-                            y=float(rotation.get("y", 0.0)),
-                            z=float(rotation.get("z", 0.0)),
-                        ),
-                    ),
-                )
-            if {"x", "y", "yaw"} <= pose.keys():
-                x = float(pose["x"])
-                y = float(pose["y"])
-                z = float(pose.get("z", 0.0))
-                yaw = float(pose["yaw"])
-                # check before the trigonometry: math.cos(inf) raises
-                # "math domain error", which says nothing useful here
-                if not all(math.isfinite(v) for v in (x, y, z, yaw)):
-                    message = (
-                        "The 'pose' reset option must be finite; got "
-                        f"x={x}, y={y}, z={z}, yaw={yaw}."
-                    )
-                    raise ValueError(message)
-                half_yaw = 0.5 * yaw
-                return _validated_reset_pose(
-                    Transformation(
-                        position=Position(x=x, y=y, z=z),
-                        rotation=Quaternion(
-                            w=math.cos(half_yaw),
-                            x=0.0,
-                            y=0.0,
-                            z=math.sin(half_yaw),
-                        ),
-                    ),
-                )
-        message = (
-            "The 'pose' reset option must be a Transformation, a mapping "
-            "with 'position' (and 'rotation'), or a mapping with 'x', 'y' "
-            f"and 'yaw'; got {pose!r}."
-        )
-        raise ValueError(message)
-
-    @staticmethod
-    def _get_info() -> dict[str, Any]:
-        return {}
+    def _policy_observation(
+        self, frame: np.ndarray, *, reset: bool = False,
+    ) -> np.ndarray:
+        if self._frame_delay is not None:
+            return self._frame_delay.push(frame, reset=reset)
+        return frame
 
     def _display_observation(self, observation: np.ndarray) -> np.ndarray:
         if self.render_mode != "human":
@@ -406,70 +456,14 @@ class DuckiematrixDB21JEnv(Env):
 
     def _get_reward(
         self,
-        pose: dict[str, dict | float],
-        previous_pose: dict[str, dict | float],
+        pose: _LanePose,
+        previous_pose: _LanePose,
     ) -> tuple[float, bool]:
-        timestamp = pose["timestamp"]
-        if type(timestamp) is not float:
-            message = (
-                "Expected 'timestamp' to be of type 'float', got "
-                f"'{type(timestamp)}'."
-            )
-            raise TypeError(message)
-        previous_timestamp = previous_pose["timestamp"]
-        if type(previous_timestamp) is not float:
-            message = (
-                "Expected 'previous_timestamp' to be of type 'float', got"
-                f" '{type(previous_timestamp)}'."
-            )
-            raise TypeError(message)
-        delta_time = timestamp - previous_timestamp
-        position = pose["position"]
-        if type(position) is not dict:
-            message = (
-                "Expected 'position' to be of type 'dict', got "
-                f"'{type(position)}'."
-            )
-            raise TypeError(message)
-        x, y, z = position.values()
-        position_array = np.array((x, z, y))
-        previous_position = previous_pose["position"]
-        if type(previous_position) is not dict:
-            message = (
-                "Expected 'previous_position' to be of type 'dict', got "
-                f"'{type(previous_position)}'."
-            )
-            raise TypeError(message)
-        x, y, z = previous_position.values()
-        previous_position_array = np.array((x, z, y))
-        speed = (
-            np.linalg.norm(position_array - previous_position_array)
-            / delta_time
-            if delta_time > 0
-            else 0
+        return _lane_reward(
+            self._lane_position_calculator, pose, previous_pose,
+            step_seconds=self._step_seconds,
+            out_of_road_penalty=self._out_of_road_penalty,
         )
-        rotation = pose["rotation"]
-        if type(rotation) is not dict:
-            message = (
-                "Expected 'rotation' to be of type 'dict', got "
-                f"'{type(rotation)}'."
-            )
-            raise TypeError(message)
-        w, x, y, z = rotation.values()
-        euler_angles = quaternion_to_euler_angles((w, x, y, z))
-        try:
-            lane_position = self._lane_position_calculator.get_lane_pos2(
-                position_array,
-                -euler_angles[-1],
-            )
-            reward = speed * lane_position.dot_dir - 10 * np.abs(
-                lane_position.dist,
-            )
-            terminated = False
-        except NotInLane:
-            reward = self._out_of_road_penalty
-            terminated = True
-        return reward, terminated
 
     def _start_components(self) -> None:
         self.robot.map_frames.start()
@@ -508,18 +502,20 @@ class DuckiematrixDB21JEnv(Env):
     @staticmethod
     def _parse_pose(
         entity_input: dict[str, Any],
-    ) -> dict[str, dict[str, float] | float] | None:
+    ) -> tuple[_LanePose, str | None] | None:
         pose = entity_input.get("pose")
         if not isinstance(pose, dict):
             return None
         header = pose.get("header")
         position = pose.get("position")
         rotation = pose.get("rotation")
-        if not isinstance(header, dict):
+        if not (
+            isinstance(header, dict) and isinstance(position, dict)
+            and isinstance(rotation, dict)
+        ):
             return None
-        if not isinstance(position, dict):
-            return None
-        if not isinstance(rotation, dict):
+        source = pose.get("source")
+        if source is not None and not isinstance(source, str):
             return None
         timestamp = header.get("timestamp")
         if not isinstance(timestamp, (int, float)):
@@ -537,7 +533,7 @@ class DuckiematrixDB21JEnv(Env):
                 "y": float(rotation.get("y", 0.0)),
                 "z": float(rotation.get("z", 0.0)),
             },
-        }
+        }, source
 
     def _consume_world_input(self, world_input: dict[str, Any]) -> bool:
         entities = world_input.get("entities")
@@ -547,8 +543,8 @@ class DuckiematrixDB21JEnv(Env):
         if not isinstance(entity_input, dict):
             return False
         observation = self._parse_observation(entity_input)
-        pose = self._parse_pose(entity_input)
-        if observation is None or pose is None:
+        pose_reading = self._parse_pose(entity_input)
+        if observation is None or pose_reading is None:
             return False
         if observation.shape != self.observation_space.shape:
             message = (
@@ -561,7 +557,7 @@ class DuckiematrixDB21JEnv(Env):
             return False
         self._session_id = session_id
         self._observation = observation
-        self._pose = pose
+        self._pose, self._pose_source = pose_reading
         self._observation_received = True
         self._pose_received = True
         return True
@@ -589,6 +585,7 @@ class DuckiematrixDB21JEnv(Env):
                 raise TypeError(message)
             if self._session_id is not None and session_id <= self._session_id:
                 continue
+            require_next_gym_session(self._session_id, session_id)
             self._observation_received = False
             self._pose_received = False
             if self._consume_world_input(world_input):
@@ -616,14 +613,11 @@ class DuckiematrixDB21JEnv(Env):
             reset_state=reset_state,
             **extra,
         )
+        payload = world_entity_output_to_native(entity_output)
         self._world_output.publish(
             {
                 "session_id": self._session_id,
-                "entities": {
-                    self._entity_name: self._world_entity_output_to_native(
-                        entity_output,
-                    ),
-                },
+                "entities": {self._entity_name: payload},
             },
         )
 
@@ -650,9 +644,10 @@ class DuckiematrixDB21JEnv(Env):
         Args:
             seed: Optional RNG seed (passed to super). Not used
                 directly by this implementation.
-            options: Optional reset options. ``options["pose"]`` puts
-                the robot at that pose instead of its initial one (see
-                ``_reset_pose_from_option`` for the accepted forms).
+            options: Set ``options["pose"]`` to a Transformation, a
+                position/quaternion mapping, or an ``x``, ``y``, ``yaw``
+                mapping (optional ``z``). Any ``source`` must match
+                the Engine's reported frame. Yaw is in radians.
 
         Returns:
             A ``(observation, info)`` tuple.
@@ -661,9 +656,10 @@ class DuckiematrixDB21JEnv(Env):
         super().reset(seed=seed, options=options)
         reset_pose = None
         if options and options.get("pose") is not None:
-            reset_pose = self._reset_pose_from_option(options["pose"])
+            reset_pose = _reset_pose_from_option(options["pose"])
         if self._session_id is None:
             self._wait_for_world_state()
+        _require_reset_pose_frame(reset_pose, self._pose_source)
         self._publish_world_output(
             0.0,
             0.0,
@@ -674,8 +670,10 @@ class DuckiematrixDB21JEnv(Env):
         if self._observation is None or self._pose is None:
             return np.ndarray(()), {}
         self._previous_pose = self._pose
-        info = self._get_info()
-        return self._get_current_observation(), info
+        observation = self._policy_observation(
+            self._get_current_observation(), reset=True,
+        )
+        return observation, self._get_info()
 
     def step(
         self,
@@ -698,8 +696,8 @@ class DuckiematrixDB21JEnv(Env):
             message = "action must contain two finite motor values."
             raise ValueError(message)
         clipped = np.clip(values, -1, 1)
-        left = 0.4 * clipped[0]
-        right = 0.4 * clipped[1]
+        left = _PWM_SCALE * clipped[0]
+        right = _PWM_SCALE * clipped[1]
         self._publish_world_output(
             float(left),
             float(right),
@@ -710,13 +708,15 @@ class DuckiematrixDB21JEnv(Env):
             return np.ndarray(()), 0, False, False, {}
         if self._previous_pose is None:
             self._previous_pose = self._pose
-            observation = self._get_current_observation()
+            observation = self._policy_observation(
+                self._get_current_observation(), reset=True,
+            )
             info = self._get_info()
             return observation, 0, False, False, info
         reward, terminated = self._get_reward(self._pose, self._previous_pose)
         self._previous_pose = self._pose
-        observation = self._get_current_observation()
-        observation = self._display_observation(observation)
+        frame = self._display_observation(self._get_current_observation())
+        observation = self._policy_observation(frame)
         info = self._get_info()
         return observation, reward, terminated, False, info
 
