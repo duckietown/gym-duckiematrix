@@ -53,8 +53,8 @@ version = get_version_from_source("src/gym_duckiematrix/__init__.py")
 
 install_requires = [
     "dtps-http>=1.6.1,<2",
-    "duckietown-messages>=0.1.3,<0.2",
-    "duckietown-sdk>=0.4.0,<0.5",
+    "duckietown-messages @ git+https://github.com/duckietown/duckietown-messages.git@851e4025f48acc87d52c66c4d843eba50e7fe7c2",
+    "duckietown-sdk @ git+https://github.com/duckietown/duckietown-sdk.git@04964022c100b79d6ffc6d837ee68573e6534931",
     "gymnasium>=1.2.0,<2",
     "matplotlib",
     "numpy",
